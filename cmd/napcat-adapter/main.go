@@ -54,6 +54,10 @@ func runMain(args []string) error {
 		Level: parseLogLevel(*logLevel),
 	}))
 
+	biliResolver := NewBilibiliResolver(BilibiliResolverOptions{
+		Logger: logger,
+	})
+
 	bridge, err := NewBridge(BridgeConfig{
 		ChannelID:       *channelID,
 		KernelHTTPURL:   *kernelURL,
@@ -67,6 +71,7 @@ func runMain(args []string) error {
 		RPCTimeout:      *rpcTimeout,
 		InitialBackoff:  defaultInitialBackoff,
 		MaxBackoff:      defaultMaxBackoff,
+		Bilibili:        biliResolver,
 		Logger:          logger,
 	})
 	if err != nil {

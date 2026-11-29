@@ -288,6 +288,7 @@ type NormalizerOptions struct {
 	Media           MediaHelper
 	HTTPClient      *http.Client
 	AudioTranscoder AudioTranscodeFunc
+	Bilibili        *BilibiliResolver
 	FFmpegPath      string
 	MaxForwardDepth int
 	MaxMediaBytes   int64
@@ -302,6 +303,7 @@ type Normalizer struct {
 	media           MediaHelper
 	httpClient      *http.Client
 	audioTranscoder AudioTranscodeFunc
+	bilibili        *BilibiliResolver
 	maxForwardDepth int
 	maxMediaBytes   int64
 	logger          *slog.Logger
@@ -352,6 +354,7 @@ func NewNormalizer(opts NormalizerOptions) *Normalizer {
 		media:           opts.Media,
 		httpClient:      httpClient,
 		audioTranscoder: transcoder,
+		bilibili:        opts.Bilibili,
 		maxForwardDepth: maxDepth,
 		maxMediaBytes:   maxMedia,
 		logger:          logger.With("component", "napcat.normalizer"),
@@ -394,10 +397,73 @@ func (n *Normalizer) NormalizeGroupMessage(ctx context.Context, ev OneBotEvent) 
 	}
 
 	blocks, replyTo, isAtBot := n.normalizeSegments(ctx, segs, ev.SelfID, 0)
+	if n.bilibili != nil && !msg.IsBot {
+		blocks = n.enrichBilibiliBlocks(ctx, blocks)
+	}
 	msg.Blocks = blocks
 	msg.ReplyToMsgID = replyTo
 	msg.IsAtBot = isAtBot
 	return msg, true, nil
+}
+
+func (n *Normalizer) enrichBilibiliBlocks(ctx context.Context, blocks []protocol.ContentBlock) []protocol.ContentBlock {
+	if n.bilibili == nil || len(blocks) == 0 {
+		return blocks
+	}
+	out := make([]protocol.ContentBlock, 0, len(blocks)+1)
+	videoAttached := false
+
+	for _, blk := range blocks {
+		if blk.Type == protocol.BlockLink {
+			cand := blk.URL
+			if cand == "" {
+				cand = blk.Text
+			}
+			var uploader BlobUploader
+			if !videoAttached {
+				uploader = n.blobs
+			}
+			if res, ok := n.bilibili.Resolve(ctx, cand, uploader); ok {
+				blk.URL = res.CanonicalURL
+				if res.Title != "" {
+					blk.Title = res.Title
+				}
+				blk.Text = res.CardText
+				out = append(out, blk)
+				if res.Video != nil {
+					videoAttached = true
+					out = append(out, protocol.ContentBlock{
+						Type:        protocol.BlockVideo,
+						Description: "B站视频: " + res.Title,
+						Media:       res.Video,
+					})
+				}
+				continue
+			}
+		}
+		out = append(out, blk)
+		if blk.Type == protocol.BlockText && !videoAttached {
+			if b23ShortURLPattern.MatchString(blk.Text) || biliVideoURLRe.MatchString(blk.Text) {
+				if res, ok := n.bilibili.Resolve(ctx, blk.Text, n.blobs); ok {
+					out = append(out, protocol.ContentBlock{
+						Type:  protocol.BlockLink,
+						URL:   res.CanonicalURL,
+						Title: res.Title,
+						Text:  res.CardText,
+					})
+					if res.Video != nil {
+						videoAttached = true
+						out = append(out, protocol.ContentBlock{
+							Type:        protocol.BlockVideo,
+							Description: "B站视频: " + res.Title,
+							Media:       res.Video,
+						})
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (n *Normalizer) normalizeSegments(

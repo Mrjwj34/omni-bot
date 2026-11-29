@@ -53,6 +53,7 @@ type BridgeConfig struct {
 	MaxBackoff      time.Duration
 	HTTPClient      *http.Client
 	AudioTranscoder AudioTranscodeFunc
+	Bilibili        *BilibiliResolver
 	Logger          *slog.Logger
 }
 
@@ -61,7 +62,11 @@ type Bridge struct {
 	kernelWS   string
 	blobs      *HTTPBlobClient
 	httpClient *http.Client
+	bilibili   *BilibiliResolver
 	logger     *slog.Logger
+
+	nickMu sync.RWMutex
+	nicks  map[string]string
 
 	// stateMu protects only pointer swaps and readiness broadcast; never held across WS I/O.
 	stateMu     sync.Mutex
@@ -122,7 +127,9 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		kernelWS:   kernelWS,
 		blobs:      NewHTTPBlobClient(cfg.KernelHTTPURL, httpClient),
 		httpClient: httpClient,
+		bilibili:   cfg.Bilibili,
 		logger:     logger.With("component", "napcat.bridge", "channel_id", cfg.ChannelID),
+		nicks:      make(map[string]string),
 		stateCh:    make(chan struct{}),
 	}, nil
 }
@@ -464,10 +471,17 @@ func (b *Bridge) handleOneBotEvent(ctx context.Context, ob *OneBotClient, ev One
 		Media:           ob,
 		HTTPClient:      b.httpClient,
 		AudioTranscoder: b.cfg.AudioTranscoder,
+		Bilibili:        b.bilibili,
 		FFmpegPath:      b.cfg.FFmpegPath,
 		MaxForwardDepth: b.cfg.MaxForwardDepth,
 		Logger:          b.logger,
 	})
+	// Share bridge-wide peer nickname cache so @QQ mentions resolve across messages.
+	b.nickMu.RLock()
+	for k, v := range b.nicks {
+		norm.nicks[k] = v
+	}
+	b.nickMu.RUnlock()
 
 	msg, ok, err := norm.NormalizeGroupMessage(ctx, ev)
 	if err != nil {
@@ -476,6 +490,11 @@ func (b *Bridge) handleOneBotEvent(ctx context.Context, ob *OneBotClient, ev One
 	}
 	if !ok {
 		return
+	}
+	if msg.SenderID != "" && msg.SenderName != "" && msg.SenderName != msg.SenderID {
+		b.nickMu.Lock()
+		b.nicks[msg.SenderID] = msg.SenderName
+		b.nickMu.Unlock()
 	}
 
 	kc := b.activeKernel()
