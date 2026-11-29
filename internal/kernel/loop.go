@@ -82,6 +82,11 @@ func (l *AgentLoop) Execute(ctx context.Context, rc *RunContext, spec *RunSpec, 
 		}
 
 		req := spec.BaseGenerateRequest(history)
+		// On the final allowed round after prior tool calls, withhold tool schemas so the model
+		// synthesizes a final reply from already-fetched tool results instead of hitting ErrMaxStepsReached.
+		if round == limit-1 && round > 0 && len(req.Tools) > 0 {
+			req.Tools = nil
+		}
 		t0 := time.Now()
 		resp, retried, err := l.generateWithControlledRetry(ctx, model, req)
 		elapsedMs := time.Since(t0).Milliseconds()

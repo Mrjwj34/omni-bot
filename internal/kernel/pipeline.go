@@ -633,6 +633,33 @@ func (p *Pipeline) defaultOnGate(ctx context.Context, rc *RunContext) error {
 	}
 
 	if hasDecReq {
+		if decErr != nil && isSafetyBlockedErr(decErr) {
+			// One historical sensitive message in <earlier_context> must not poison subsequent turns;
+			// retry once with only <latest_message>, and gracefully skip if the latest message itself is blocked.
+			if len(earlierLines) > 0 {
+				if retryReq, _, rErr := p.emotion.BuildGateDecisionRequest(ctx, rc.RoomID, nil, latestLines, isAtBot); rErr == nil {
+					if retryRes, dErr := decModel.Decide(ctx, retryReq); dErr == nil {
+						decRes = retryRes
+						decErr = nil
+					} else {
+						decErr = dErr
+					}
+				}
+			}
+			if decErr != nil && isSafetyBlockedErr(decErr) && !rc.Trigger.BypassGate {
+				p.logger.Warn("decision gate input blocked by safety filter; skipping turn gracefully",
+					"room_id", rc.RoomID,
+					"run_id", rc.RunID,
+				)
+				rc.Gate.ShouldReply = false
+				rc.Gate.Reason = "safety_blocked"
+				decErr = nil
+				hasDecReq = false
+			}
+		}
+	}
+
+	if hasDecReq {
 		if decErr != nil {
 			if !rc.Trigger.BypassGate {
 				return fmt.Errorf("decision gate failed: %w", decErr)
@@ -1301,12 +1328,22 @@ func RenderBlocksText(blocks []protocol.ContentBlock) string {
 				parts = append(parts, "@"+name)
 			}
 		case protocol.BlockLink:
-			label := strings.TrimSpace(b.Title)
-			if label == "" {
-				label = strings.TrimSpace(b.URL)
-			}
-			if label != "" {
-				parts = append(parts, "[链接: "+label+"]")
+			richText := strings.TrimSpace(b.Text)
+			title := strings.TrimSpace(b.Title)
+			linkURL := strings.TrimSpace(b.URL)
+			switch {
+			case strings.HasPrefix(richText, "[B站视频分享"):
+				if linkURL != "" && !strings.Contains(richText, linkURL) {
+					parts = append(parts, richText+" "+linkURL)
+				} else {
+					parts = append(parts, richText)
+				}
+			case title != "" && linkURL != "":
+				parts = append(parts, fmt.Sprintf("[链接: %s (%s)]", title, linkURL))
+			case title != "":
+				parts = append(parts, "[链接: "+title+"]")
+			case linkURL != "":
+				parts = append(parts, "[链接: "+linkURL+"]")
 			}
 		case protocol.BlockImage:
 			if d := strings.TrimSpace(b.Description); d != "" {
@@ -1628,7 +1665,9 @@ func extractReplyRefIDs(contentJSON string) []string {
 
 func renderTimelineMessageText(m store.TimelineMessage) string {
 	txt := strings.TrimSpace(m.RenderedText)
-	if strings.HasPrefix(txt, "[合并转发:") && m.ContentJSON != "" && m.ContentJSON != "[]" {
+	needsExpand := strings.HasPrefix(txt, "[合并转发:") ||
+		(strings.Contains(txt, "[链接:") && !strings.Contains(txt, "http://") && !strings.Contains(txt, "https://"))
+	if needsExpand && m.ContentJSON != "" && m.ContentJSON != "[]" {
 		var blocks []protocol.ContentBlock
 		if err := json.Unmarshal([]byte(m.ContentJSON), &blocks); err == nil {
 			if expanded := RenderBlocksText(blocks); expanded != "" {
@@ -1637,6 +1676,16 @@ func renderTimelineMessageText(m store.TimelineMessage) string {
 		}
 	}
 	return txt
+}
+
+func isSafetyBlockedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "prohibited_content") ||
+		strings.Contains(lower, "input blocked") ||
+		strings.Contains(lower, "prohibited use policy")
 }
 
 func renderForwardTreeText(nodes []protocol.ForwardNode, depth int) string {
