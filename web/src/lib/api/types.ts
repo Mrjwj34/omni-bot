@@ -317,6 +317,7 @@ export interface ModelSlotConfig {
 	slot: 'chat' | 'decision' | 'summary' | 'vision' | 'embedding' | 'tts' | 'stt';
 	provider_id: string;
 	model_id: string;
+	voice_id?: string;
 	capabilities?: {
 		vision?: boolean;
 		audio_in?: boolean;

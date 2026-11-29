@@ -322,6 +322,14 @@ func TestHTTPAPI_FullContractAndSecretRedaction(t *testing.T) {
 				"api_key":    rawSecret,
 				"enabled":    true,
 			},
+			{
+				"id":       "fishaudio",
+				"name":     "Fish Audio",
+				"kind":     "fishaudio",
+				"base_url": "https://api.fish.audio/v1",
+				"api_key":  "sk-fish-test-key",
+				"enabled":  true,
+			},
 		},
 		"model_slots": []map[string]any{
 			{
@@ -331,6 +339,12 @@ func TestHTTPAPI_FullContractAndSecretRedaction(t *testing.T) {
 				"capabilities": map[string]any{
 					"vision": true,
 				},
+			},
+			{
+				"slot":        "tts",
+				"provider_id": "fishaudio",
+				"model_id":    "s2.1-pro-free",
+				"voice_id":    "voice-ref-001",
 			},
 		},
 		"features": map[string]any{
@@ -359,8 +373,17 @@ func TestHTTPAPI_FullContractAndSecretRedaction(t *testing.T) {
 	}
 	var cfgView APIRuntimeConfig
 	unmarshalJSON(t, getCfgRaw, &cfgView)
-	if len(cfgView.Providers) != 1 || cfgView.Providers[0].SecretKey != "custom-gemini-key" || !cfgView.Providers[0].HasAPIKey || !strings.HasPrefix(cfgView.Providers[0].APIKeyHint, "***") {
+	if len(cfgView.Providers) != 2 || cfgView.Providers[0].SecretKey != "custom-gemini-key" || !cfgView.Providers[0].HasAPIKey || !strings.HasPrefix(cfgView.Providers[0].APIKeyHint, "***") {
 		t.Fatalf("expected redacted provider key metadata with custom secret_key, got %+v", cfgView.Providers)
+	}
+	var gotTTSVoice string
+	for _, s := range cfgView.ModelSlots {
+		if s.Slot == "tts" {
+			gotTTSVoice = s.VoiceID
+		}
+	}
+	if gotTTSVoice != "voice-ref-001" {
+		t.Fatalf("expected tts slot voice_id=voice-ref-001, got %q (slots=%+v)", gotTTSVoice, cfgView.ModelSlots)
 	}
 	if !cfgView.Features.BashEnabled || !cfgView.Features.VoiceEnabled {
 		t.Fatalf("expected bash_enabled=true and voice_enabled=true after config patch, got %+v", cfgView.Features)

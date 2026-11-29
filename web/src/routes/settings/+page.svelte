@@ -62,6 +62,7 @@
 		tone: BadgeTone;
 		provider_id: string;
 		model_id: string;
+		voice_id: string;
 		capabilities: Record<CapabilityKey, boolean>;
 	}
 
@@ -104,6 +105,7 @@
 				tone: 'mint',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: true, audio_in: true, video_in: true, tool_use: true, thinking: true }
 			},
 			{
@@ -113,6 +115,7 @@
 				tone: 'coral',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: false, audio_in: false, video_in: false, tool_use: false, thinking: false }
 			},
 			{
@@ -122,6 +125,7 @@
 				tone: 'sky',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: false, audio_in: false, video_in: false, tool_use: false, thinking: false }
 			},
 			{
@@ -131,6 +135,7 @@
 				tone: 'amber',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: true, audio_in: false, video_in: false, tool_use: false, thinking: false }
 			},
 			{
@@ -140,6 +145,7 @@
 				tone: 'lilac',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: false, audio_in: false, video_in: false, tool_use: false, thinking: false }
 			},
 			{
@@ -149,6 +155,7 @@
 				tone: 'coral',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: false, audio_in: false, video_in: false, tool_use: false, thinking: false }
 			},
 			{
@@ -158,6 +165,7 @@
 				tone: 'sky',
 				provider_id: '',
 				model_id: '',
+				voice_id: '',
 				capabilities: { vision: false, audio_in: true, video_in: false, tool_use: false, thinking: false }
 			}
 		];
@@ -273,6 +281,7 @@
 				...def,
 				provider_id: found.provider_id ?? '',
 				model_id: found.model_id ?? '',
+				voice_id: found.voice_id ?? '',
 				capabilities: {
 					vision: Boolean(caps.vision ?? def.capabilities.vision),
 					audio_in: Boolean(caps.audio_in ?? def.capabilities.audio_in),
@@ -530,6 +539,7 @@
 					slot: s.wireSlot,
 					provider_id: s.provider_id,
 					model_id: s.model_id.trim(),
+					...(s.key === 'tts' || s.voice_id.trim() ? { voice_id: s.voice_id.trim() } : {}),
 					capabilities: {
 						vision: s.capabilities.vision,
 						audio_in: s.capabilities.audio_in,
@@ -913,6 +923,17 @@
 									<Input bind:value={slot.model_id} placeholder="例如 gemini-2.5-flash" />
 								</label>
 							</div>
+
+							{#if slot.key === 'tts'}
+								<label class="block space-y-1">
+									<span class="text-[11px] font-medium text-ink-muted">音色 ID（Reference ID）</span>
+									<Input
+										bind:value={slot.voice_id}
+										placeholder="例如 Fish Audio reference_id"
+										class="font-mono text-xs"
+									/>
+								</label>
+							{/if}
 
 							<div class="flex flex-wrap items-center gap-1.5 pt-0.5">
 								{#each CAPABILITY_ITEMS as cap (cap.key)}

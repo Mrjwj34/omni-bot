@@ -201,6 +201,7 @@ type APIModelSlotConfig struct {
 	Slot         string                    `json:"slot"`
 	ProviderID   string                    `json:"provider_id"`
 	ModelID      string                    `json:"model_id"`
+	VoiceID      string                    `json:"voice_id,omitempty"`
 	Capabilities *APIModelSlotCapabilities `json:"capabilities,omitempty"`
 }
 
@@ -1306,6 +1307,10 @@ func (rt *Runtime) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		for _, p := range cfg.Providers {
 			providerKindByID[p.ID] = p.Kind
 		}
+		existingModelsByID := make(map[string]store.ModelConfig, len(cfg.Models))
+		for _, m := range cfg.Models {
+			existingModelsByID[m.ID] = m
+		}
 		nextModels := make([]store.ModelConfig, 0, len(patch.ModelSlots))
 		var nextSlots store.SlotBindings
 		for _, ms := range patch.ModelSlots {
@@ -1320,12 +1325,33 @@ func (rt *Runtime) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 				caps.AudioIn = ms.Capabilities.AudioIn
 				caps.VideoIn = ms.Capabilities.VideoIn
 			}
+			var params map[string]any
+			if prev, ok := existingModelsByID[logicalID]; ok && len(prev.DefaultParams) > 0 {
+				params = make(map[string]any, len(prev.DefaultParams))
+				for k, v := range prev.DefaultParams {
+					params[k] = v
+				}
+			}
+			if slot == "tts" || strings.TrimSpace(ms.VoiceID) != "" {
+				if voiceID := strings.TrimSpace(ms.VoiceID); voiceID != "" {
+					if params == nil {
+						params = make(map[string]any)
+					}
+					params["reference_id"] = voiceID
+				} else if params != nil {
+					delete(params, "reference_id")
+				}
+			}
+			if len(params) == 0 {
+				params = nil
+			}
 			nextModels = append(nextModels, store.ModelConfig{
-				ID:           logicalID,
-				ProviderID:   strings.TrimSpace(ms.ProviderID),
-				Protocol:     inferProtocolForSlot(slot, providerKindByID[ms.ProviderID]),
-				ModelID:      strings.TrimSpace(ms.ModelID),
-				Capabilities: caps,
+				ID:            logicalID,
+				ProviderID:    strings.TrimSpace(ms.ProviderID),
+				Protocol:      inferProtocolForSlot(slot, providerKindByID[ms.ProviderID]),
+				ModelID:       strings.TrimSpace(ms.ModelID),
+				Capabilities:  caps,
+				DefaultParams: params,
 			})
 			switch slot {
 			case "chat":
@@ -1629,10 +1655,17 @@ func (rt *Runtime) buildAPIRuntimeConfig(ctx context.Context) (APIRuntimeConfig,
 		if !ok {
 			continue
 		}
+		var voiceID string
+		if m.DefaultParams != nil {
+			if v, ok := m.DefaultParams["reference_id"].(string); ok {
+				voiceID = strings.TrimSpace(v)
+			}
+		}
 		slots = append(slots, APIModelSlotConfig{
 			Slot:       se.name,
 			ProviderID: m.ProviderID,
 			ModelID:    m.ModelID,
+			VoiceID:    voiceID,
 			Capabilities: &APIModelSlotCapabilities{
 				Vision:  m.Capabilities.Vision,
 				AudioIn: m.Capabilities.AudioIn,
