@@ -203,6 +203,36 @@ func (s *Store) ListRecentTimeline(ctx context.Context, roomID string, limit int
 	return msgs, nil
 }
 
+// GetTimelineMessageByMsgID fetches the most recent message matching msgID within roomID.
+func (s *Store) GetTimelineMessageByMsgID(ctx context.Context, roomID, msgID string) (TimelineMessage, bool, error) {
+	if roomID == "" || msgID == "" {
+		return TimelineMessage{}, false, nil
+	}
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT seq_id, channel_id, room_id, msg_id, sender_id, sender_name,
+		        is_bot, is_at_bot, timestamp_ms, content_json, rendered_text, status, archived_to_memory
+		 FROM timeline_messages
+		 WHERE room_id = ? AND msg_id = ?
+		 ORDER BY seq_id DESC
+		 LIMIT 1`,
+		roomID, msgID,
+	)
+	if err != nil {
+		return TimelineMessage{}, false, fmt.Errorf("store: get timeline message by msg_id: %w", err)
+	}
+	defer rows.Close()
+
+	msgs, err := scanTimelineRows(rows)
+	if err != nil {
+		return TimelineMessage{}, false, err
+	}
+	if len(msgs) == 0 {
+		return TimelineMessage{}, false, nil
+	}
+	return msgs[0], true, nil
+}
+
 // ListUnarchivedTimeline returns messages not yet archived to memory, ordered oldest first.
 func (s *Store) ListUnarchivedTimeline(ctx context.Context, roomID string, limit int) ([]TimelineMessage, error) {
 	if limit <= 0 {

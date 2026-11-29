@@ -5,6 +5,7 @@
 ## 目录索引
 
 - `ai/` — AI 三层抽象（Provider / Protocol / Model）、协议适配器与多模态降级中间件。
+- `bilibili/` — B 站分享链接解析器，支持 `b23.tv`/`BV`/`av` 元信息、热评与完整 MP4 原片拉取。
 - `channel/` — Channel Hub WS JSON-RPC 2.0 服务端、WebUI 实时广播与 HTTP Blob 媒体端点。
 - `envload/` — 开发期与离线评测用的轻量 `.env.local` 环境变量加载器。
 - `kernel/` — Bot Kernel 核心运行时、Single-Flight 串行总线、三阶段钩子管线、Agent Loop 与 WebUI HTTP API。

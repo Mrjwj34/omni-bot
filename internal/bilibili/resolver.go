@@ -1,4 +1,4 @@
-package main
+package bilibili
 
 import (
 	"context"
@@ -19,21 +19,29 @@ import (
 )
 
 const (
-	defaultBiliAPIBase = "https://api.bilibili.com"
-	biliUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	biliCookieTTL      = 6 * time.Hour
-	biliResultCacheTTL = 6 * time.Hour
-	biliMaxCacheItems  = 128
+	defaultAPIBase       = "https://api.bilibili.com"
+	defaultMaxVideoBytes = 128 << 20
+	biliUserAgent        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	biliCookieTTL        = 6 * time.Hour
+	biliResultCacheTTL   = 6 * time.Hour
+	biliMaxCacheItems    = 128
+	videoDownloadTimeout = 120 * time.Second
 )
 
 var (
 	b23ShortURLPattern = regexp.MustCompile(`https?://(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z_-]+`)
 	biliVideoURLRe     = regexp.MustCompile(`https?://(?:www\.|m\.)?bilibili\.com/video/((?:BV[0-9A-Za-z]{10}|av\d+))[^\s"'<>]*`)
+	bvidPattern        = regexp.MustCompile(`\bBV[0-9A-Za-z]{10}\b`)
 	biliAVIDPattern    = regexp.MustCompile(`(?i)\bav(\d+)\b`)
 )
 
-// BilibiliResult holds enriched Bilibili video metadata, canonical URL, and optional uploaded MP4 video ref.
-type BilibiliResult struct {
+// BlobUploader stores a downloaded MP4 stream in the Kernel blob store.
+type BlobUploader interface {
+	Upload(ctx context.Context, mimeType string, data []byte) (protocol.MediaRef, error)
+}
+
+// Result holds enriched Bilibili video metadata, canonical URL, and optional uploaded MP4 video ref.
+type Result struct {
 	BVID         string
 	CanonicalURL string
 	Title        string
@@ -41,14 +49,23 @@ type BilibiliResult struct {
 	Video        *protocol.MediaRef
 }
 
-type cachedBiliEntry struct {
-	result    BilibiliResult
+type cachedEntry struct {
+	result    Result
 	expiresAt time.Time
 }
 
-// BilibiliResolver resolves b23.tv short links and Bilibili video URLs into metadata, hot comments,
+// Options configures a Bilibili Resolver.
+type Options struct {
+	APIBase       string
+	HTTPClient    *http.Client
+	MaxVideoBytes int64
+	Logger        *slog.Logger
+	Now           func() time.Time
+}
+
+// Resolver resolves b23.tv short links and Bilibili video URLs into metadata, hot comments,
 // and full progressive MP4 video blobs without duration truncation.
-type BilibiliResolver struct {
+type Resolver struct {
 	apiBase       string
 	httpClient    *http.Client
 	maxVideoBytes int64
@@ -59,27 +76,19 @@ type BilibiliResolver struct {
 	cookieReadyAt time.Time
 
 	cacheMu sync.RWMutex
-	cache   map[string]cachedBiliEntry
+	cache   map[string]cachedEntry
 }
 
-type BilibiliResolverOptions struct {
-	APIBase       string
-	HTTPClient    *http.Client
-	MaxVideoBytes int64
-	Logger        *slog.Logger
-	Now           func() time.Time
-}
-
-func NewBilibiliResolver(opts BilibiliResolverOptions) *BilibiliResolver {
+func NewResolver(opts Options) *Resolver {
 	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBase), "/")
 	if apiBase == "" {
-		apiBase = defaultBiliAPIBase
+		apiBase = defaultAPIBase
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
 		jar, _ := cookiejar.New(nil)
 		hc = &http.Client{
-			Timeout: 35 * time.Second,
+			Timeout: videoDownloadTimeout,
 			Jar:     jar,
 		}
 	} else if hc.Jar == nil {
@@ -90,7 +99,7 @@ func NewBilibiliResolver(opts BilibiliResolverOptions) *BilibiliResolver {
 	}
 	maxBytes := opts.MaxVideoBytes
 	if maxBytes <= 0 {
-		maxBytes = defaultMaxMediaBytes
+		maxBytes = defaultMaxVideoBytes
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -100,29 +109,37 @@ func NewBilibiliResolver(opts BilibiliResolverOptions) *BilibiliResolver {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &BilibiliResolver{
+	return &Resolver{
 		apiBase:       apiBase,
 		httpClient:    hc,
 		maxVideoBytes: maxBytes,
-		logger:        logger.With("component", "napcat.bilibili"),
+		logger:        logger.With("component", "bilibili.resolver"),
 		now:           nowFn,
-		cache:         make(map[string]cachedBiliEntry),
+		cache:         make(map[string]cachedEntry),
 	}
 }
 
+// ContainsLink reports whether rawText contains a Bilibili short link or video URL.
+func ContainsLink(rawText string) bool {
+	if strings.TrimSpace(rawText) == "" {
+		return false
+	}
+	return b23ShortURLPattern.MatchString(rawText) || biliVideoURLRe.MatchString(rawText)
+}
+
 // Resolve inspects rawText (URL or message text) for a Bilibili video link and returns enriched metadata + optional video blob.
-func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs BlobUploader) (BilibiliResult, bool) {
+func (r *Resolver) Resolve(ctx context.Context, rawText string, blobs BlobUploader) (Result, bool) {
 	if r == nil || strings.TrimSpace(rawText) == "" {
-		return BilibiliResult{}, false
+		return Result{}, false
 	}
 
 	vid, page, ok := r.extractVideoTarget(ctx, rawText)
 	if !ok {
-		return BilibiliResult{}, false
+		return Result{}, false
 	}
 
 	cacheKey := strings.ToLower(vid) + ":p" + strconv.Itoa(page)
-	if cached, hit := r.getCached(cacheKey); hit {
+	if cached, hit := r.getCached(cacheKey); hit && (cached.Video != nil || blobs == nil) {
 		return cached, true
 	}
 
@@ -130,7 +147,7 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 
 	vdata, ok := r.fetchVideoView(ctx, vid)
 	if !ok {
-		return BilibiliResult{}, false
+		return Result{}, false
 	}
 
 	bvid := strings.TrimSpace(vdata.BVID)
@@ -161,7 +178,6 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 		}
 	}
 
-	// Fetch top hot comments and progressive MP4 stream concurrently.
 	var (
 		wg       sync.WaitGroup
 		comments []string
@@ -180,7 +196,7 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			vCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+			vCtx, cancel := context.WithTimeout(ctx, videoDownloadTimeout)
 			defer cancel()
 			videoRef = r.fetchAndUploadVideo(vCtx, bvid, cid, blobs)
 		}()
@@ -218,10 +234,10 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 		"BV号:" + bvid,
 		fmt.Sprintf("分区:%s 时长:%s 播放:%s 弹幕:%s 点赞:%s",
 			tname,
-			formatBiliDuration(partDuration),
-			formatBiliCount(vdata.Stat.View),
-			formatBiliCount(vdata.Stat.Danmaku),
-			formatBiliCount(vdata.Stat.Like),
+			formatDuration(partDuration),
+			formatCount(vdata.Stat.View),
+			formatCount(vdata.Stat.Danmaku),
+			formatCount(vdata.Stat.Like),
 		),
 	}
 	if desc != "" {
@@ -237,7 +253,7 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 	}
 	cardText := header + " | " + strings.Join(infoParts, " | ") + "]"
 
-	res := BilibiliResult{
+	res := Result{
 		BVID:         bvid,
 		CanonicalURL: canonicalURL,
 		Title:        title,
@@ -246,10 +262,22 @@ func (r *BilibiliResolver) Resolve(ctx context.Context, rawText string, blobs Bl
 	}
 	r.putCached(cacheKey, res)
 	r.putCached(strings.ToLower(bvid)+":p"+strconv.Itoa(pageIdx), res)
+
+	var videoBytes int64
+	if videoRef != nil {
+		videoBytes = videoRef.SizeBytes
+	}
+	r.logger.Info("resolved bilibili share",
+		"bvid", bvid,
+		"page", pageIdx,
+		"comments", len(comments),
+		"has_video", videoRef != nil,
+		"video_bytes", videoBytes,
+	)
 	return res, true
 }
 
-func (r *BilibiliResolver) extractVideoTarget(ctx context.Context, rawText string) (string, int, bool) {
+func (r *Resolver) extractVideoTarget(ctx context.Context, rawText string) (string, int, bool) {
 	expanded := rawText
 	if shortURL := b23ShortURLPattern.FindString(rawText); shortURL != "" {
 		if resolved := r.resolveShortLink(ctx, shortURL); resolved != "" {
@@ -259,11 +287,11 @@ func (r *BilibiliResolver) extractVideoTarget(ctx context.Context, rawText strin
 
 	if m := biliVideoURLRe.FindStringSubmatch(expanded); len(m) >= 2 {
 		fullURL := m[0]
-		vid := normalizeBiliID(m[1])
+		vid := normalizeID(m[1])
 		return vid, parsePageParam(fullURL), true
 	}
 	if bvid := bvidPattern.FindString(expanded); bvid != "" {
-		return normalizeBiliID(bvid), parsePageParam(expanded), true
+		return normalizeID(bvid), parsePageParam(expanded), true
 	}
 	if m := biliAVIDPattern.FindStringSubmatch(expanded); len(m) >= 2 && strings.Contains(strings.ToLower(expanded), "bilibili") {
 		return "av" + m[1], parsePageParam(expanded), true
@@ -271,32 +299,43 @@ func (r *BilibiliResolver) extractVideoTarget(ctx context.Context, rawText strin
 	return "", 0, false
 }
 
-func (r *BilibiliResolver) resolveShortLink(ctx context.Context, shortURL string) string {
+func (r *Resolver) resolveShortLink(ctx context.Context, shortURL string) string {
 	rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	// Do not follow into huge HTML pages if Location header already contains the target URL;
-	// stop after redirect chain completes and read only Final URL.
+	// Stop at the first redirect to read Location directly without triggering Bilibili's 412 HTML anti-bot check.
+	noRedirectClient := *r.httpClient
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	req, err := http.NewRequestWithContext(rCtx, http.MethodGet, shortURL, nil)
 	if err != nil {
 		return ""
 	}
 	req.Header.Set("User-Agent", biliUserAgent)
 
-	resp, err := r.httpClient.Do(req)
+	resp, err := noRedirectClient.Do(req)
 	if err != nil {
-		r.logger.Debug("resolve b23 short link failed", "url", shortURL, "err", err)
+		r.logger.Warn("resolve b23 short link failed", "url", shortURL, "err", err)
 		return ""
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
+
+	if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+		if resolved, err := req.URL.Parse(loc); err == nil {
+			return resolved.String()
+		}
+		return loc
+	}
 	if resp.Request != nil && resp.Request.URL != nil {
 		return resp.Request.URL.String()
 	}
 	return ""
 }
 
-func (r *BilibiliResolver) ensureCookies(ctx context.Context, force bool) {
+func (r *Resolver) ensureCookies(ctx context.Context, force bool) {
 	r.cookieMu.Lock()
 	defer r.cookieMu.Unlock()
 
@@ -332,12 +371,16 @@ func (r *BilibiliResolver) ensureCookies(ctx context.Context, force bool) {
 	}
 	if r.httpClient.Jar != nil {
 		if u, err := url.Parse(r.apiBase); err == nil {
+			domain := ""
+			if strings.HasSuffix(strings.ToLower(u.Hostname()), "bilibili.com") {
+				domain = ".bilibili.com"
+			}
 			var cookies []*http.Cookie
 			if b3 := strings.TrimSpace(payload.Data.B3); b3 != "" {
-				cookies = append(cookies, &http.Cookie{Name: "buvid3", Value: b3, Path: "/"})
+				cookies = append(cookies, &http.Cookie{Name: "buvid3", Value: b3, Path: "/", Domain: domain})
 			}
 			if b4 := strings.TrimSpace(payload.Data.B4); b4 != "" {
-				cookies = append(cookies, &http.Cookie{Name: "buvid4", Value: b4, Path: "/"})
+				cookies = append(cookies, &http.Cookie{Name: "buvid4", Value: b4, Path: "/", Domain: domain})
 			}
 			if len(cookies) > 0 {
 				r.httpClient.Jar.SetCookies(u, cookies)
@@ -347,7 +390,7 @@ func (r *BilibiliResolver) ensureCookies(ctx context.Context, force bool) {
 	}
 }
 
-type biliViewData struct {
+type viewData struct {
 	BVID     string `json:"bvid"`
 	AID      int64  `json:"aid"`
 	CID      int64  `json:"cid"`
@@ -370,14 +413,14 @@ type biliViewData struct {
 	} `json:"pages"`
 }
 
-func (r *BilibiliResolver) fetchVideoView(ctx context.Context, vid string) (biliViewData, bool) {
+func (r *Resolver) fetchVideoView(ctx context.Context, vid string) (viewData, bool) {
 	q := url.Values{}
 	if strings.HasPrefix(strings.ToUpper(vid), "BV") {
-		q.Set("bvid", normalizeBiliID(vid))
+		q.Set("bvid", normalizeID(vid))
 	} else if strings.HasPrefix(strings.ToLower(vid), "av") {
 		q.Set("aid", vid[2:])
 	} else {
-		return biliViewData{}, false
+		return viewData{}, false
 	}
 
 	endpoint := r.apiBase + "/x/web-interface/view?" + q.Encode()
@@ -386,7 +429,7 @@ func (r *BilibiliResolver) fetchVideoView(ctx context.Context, vid string) (bili
 		req, err := http.NewRequestWithContext(vCtx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			cancel()
-			return biliViewData{}, false
+			return viewData{}, false
 		}
 		req.Header.Set("User-Agent", biliUserAgent)
 		req.Header.Set("Referer", "https://www.bilibili.com/")
@@ -410,22 +453,22 @@ func (r *BilibiliResolver) fetchVideoView(ctx context.Context, vid string) (bili
 			continue
 		}
 		if readErr != nil || status != http.StatusOK {
-			return biliViewData{}, false
+			return viewData{}, false
 		}
 
 		var env struct {
-			Code int          `json:"code"`
-			Data biliViewData `json:"data"`
+			Code int      `json:"code"`
+			Data viewData `json:"data"`
 		}
 		if err := json.Unmarshal(raw, &env); err != nil || env.Code != 0 || strings.TrimSpace(env.Data.Title) == "" {
-			return biliViewData{}, false
+			return viewData{}, false
 		}
 		return env.Data, true
 	}
-	return biliViewData{}, false
+	return viewData{}, false
 }
 
-func (r *BilibiliResolver) fetchHotComments(ctx context.Context, aid int64, topN int) []string {
+func (r *Resolver) fetchHotComments(ctx context.Context, aid int64, topN int) []string {
 	q := url.Values{}
 	q.Set("type", "1")
 	q.Set("oid", strconv.FormatInt(aid, 10))
@@ -480,12 +523,12 @@ func (r *BilibiliResolver) fetchHotComments(ctx context.Context, aid int64, topN
 			uname = "网友"
 		}
 		msg = truncateRunes(msg, 90)
-		out = append(out, fmt.Sprintf("%d.@%s(👍%s):“%s”", len(out)+1, uname, formatBiliCount(rep.Like), msg))
+		out = append(out, fmt.Sprintf("%d.@%s(👍%s):“%s”", len(out)+1, uname, formatCount(rep.Like), msg))
 	}
 	return out
 }
 
-func (r *BilibiliResolver) fetchAndUploadVideo(ctx context.Context, bvid string, cid int64, blobs BlobUploader) *protocol.MediaRef {
+func (r *Resolver) fetchAndUploadVideo(ctx context.Context, bvid string, cid int64, blobs BlobUploader) *protocol.MediaRef {
 	q := url.Values{}
 	q.Set("bvid", bvid)
 	q.Set("cid", strconv.FormatInt(cid, 10))
@@ -504,12 +547,13 @@ func (r *BilibiliResolver) fetchAndUploadVideo(ctx context.Context, bvid string,
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		r.logger.Debug("bilibili playurl failed", "bvid", bvid, "err", err)
+		r.logger.Warn("bilibili playurl failed", "bvid", bvid, "err", err)
 		return nil
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	_ = resp.Body.Close()
 	if readErr != nil || resp.StatusCode != http.StatusOK {
+		r.logger.Warn("bilibili playurl bad status", "bvid", bvid, "status", resp.StatusCode, "err", readErr)
 		return nil
 	}
 
@@ -524,6 +568,7 @@ func (r *BilibiliResolver) fetchAndUploadVideo(ctx context.Context, bvid string,
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil || env.Code != 0 || len(env.Data.DURL) == 0 {
+		r.logger.Warn("bilibili playurl empty durl", "bvid", bvid, "code", env.Code)
 		return nil
 	}
 
@@ -556,16 +601,18 @@ func (r *BilibiliResolver) fetchAndUploadVideo(ctx context.Context, bvid string,
 
 		vResp, err := r.httpClient.Do(vReq)
 		if err != nil {
+			r.logger.Warn("bilibili video stream request failed", "bvid", bvid, "attempt", i+1, "err", err)
 			continue
 		}
 		if vResp.StatusCode < 200 || vResp.StatusCode >= 300 {
 			_ = vResp.Body.Close()
+			r.logger.Warn("bilibili video stream non-2xx", "bvid", bvid, "attempt", i+1, "status", vResp.StatusCode)
 			continue
 		}
 		data, err := readLimited(vResp.Body, r.maxVideoBytes)
 		_ = vResp.Body.Close()
 		if err != nil || len(data) == 0 {
-			r.logger.Debug("download bilibili video stream failed", "bvid", bvid, "err", err)
+			r.logger.Warn("download bilibili video stream failed", "bvid", bvid, "attempt", i+1, "err", err)
 			continue
 		}
 
@@ -579,17 +626,17 @@ func (r *BilibiliResolver) fetchAndUploadVideo(ctx context.Context, bvid string,
 	return nil
 }
 
-func (r *BilibiliResolver) getCached(key string) (BilibiliResult, bool) {
+func (r *Resolver) getCached(key string) (Result, bool) {
 	r.cacheMu.RLock()
 	entry, ok := r.cache[key]
 	r.cacheMu.RUnlock()
 	if !ok || r.now().After(entry.expiresAt) {
-		return BilibiliResult{}, false
+		return Result{}, false
 	}
 	return entry.result, true
 }
 
-func (r *BilibiliResolver) putCached(key string, res BilibiliResult) {
+func (r *Resolver) putCached(key string, res Result) {
 	r.cacheMu.Lock()
 	if len(r.cache) >= biliMaxCacheItems {
 		now := r.now()
@@ -602,14 +649,28 @@ func (r *BilibiliResolver) putCached(key string, res BilibiliResult) {
 			clear(r.cache)
 		}
 	}
-	r.cache[key] = cachedBiliEntry{
+	r.cache[key] = cachedEntry{
 		result:    res,
 		expiresAt: r.now().Add(biliResultCacheTTL),
 	}
 	r.cacheMu.Unlock()
 }
 
-func normalizeBiliID(id string) string {
+func readLimited(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxVideoBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("media exceeds limit of %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func normalizeID(id string) string {
 	id = strings.TrimSpace(id)
 	if len(id) >= 2 && strings.EqualFold(id[:2], "bv") {
 		return "BV" + id[2:]
@@ -629,7 +690,7 @@ func parsePageParam(raw string) int {
 	return p
 }
 
-func formatBiliDuration(sec int) string {
+func formatDuration(sec int) string {
 	if sec <= 0 {
 		return "00:00"
 	}
@@ -642,7 +703,7 @@ func formatBiliDuration(sec int) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-func formatBiliCount(n int64) string {
+func formatCount(n int64) string {
 	if n >= 10000 {
 		return fmt.Sprintf("%.1f万", float64(n)/10000.0)
 	}

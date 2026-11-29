@@ -1,4 +1,4 @@
-package main
+package bilibili
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"omni-bot/internal/protocol"
@@ -27,7 +28,7 @@ func (s *stubBlobUploader) Upload(_ context.Context, mimeType string, data []byt
 	}, nil
 }
 
-func TestBilibiliResolver_EnrichesMetadataCommentsAndVideo(t *testing.T) {
+func TestResolver_EnrichesMetadataCommentsAndVideo(t *testing.T) {
 	t.Parallel()
 
 	fakeMP4 := []byte("\x00\x00\x00\x18ftypmp42bili-full-video-bytes")
@@ -97,9 +98,7 @@ func TestBilibiliResolver_EnrichesMetadataCommentsAndVideo(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	resolver := NewBilibiliResolver(BilibiliResolverOptions{
-		APIBase: srv.URL,
-	})
+	resolver := NewResolver(Options{APIBase: srv.URL})
 	blobs := &stubBlobUploader{}
 
 	res, ok := resolver.Resolve(t.Context(), "https://www.bilibili.com/video/BV1X1y3zjEcW?share_source=qq", blobs)
@@ -125,5 +124,31 @@ func TestBilibiliResolver_EnrichesMetadataCommentsAndVideo(t *testing.T) {
 	res2, ok := resolver.Resolve(t.Context(), "https://www.bilibili.com/video/BV1X1y3zjEcW", blobs)
 	if !ok || res2.CardText != res.CardText || len(blobs.uploads) != 1 {
 		t.Fatalf("expected cached resolution without duplicate upload: ok=%v uploads=%d", ok, len(blobs.uploads))
+	}
+}
+
+func TestResolver_ResolveShortLinkDoesNotFollowRedirect(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/short":
+			w.Header().Set("Location", "https://www.bilibili.com/video/BV1yr1Tz4EuM?p=2")
+			w.WriteHeader(http.StatusFound)
+		default:
+			targetHits.Add(1)
+			http.Error(w, "anti-bot 412", http.StatusPreconditionFailed)
+		}
+	}))
+	defer srv.Close()
+
+	resolver := NewResolver(Options{APIBase: srv.URL})
+	got := resolver.resolveShortLink(t.Context(), srv.URL+"/short")
+	if got != "https://www.bilibili.com/video/BV1yr1Tz4EuM?p=2" {
+		t.Fatalf("expected Location URL directly, got %q", got)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("expected no redirect follow, got %d hits", targetHits.Load())
 	}
 }

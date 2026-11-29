@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 
 	"omni-bot/internal/ai"
+	"omni-bot/internal/bilibili"
 	"omni-bot/internal/channel"
 	"omni-bot/internal/meme"
 	"omni-bot/internal/memory"
@@ -777,7 +779,7 @@ func TestCollectTimelineMediaParts_PreservesRecentAndForwardMedia(t *testing.T) 
 		},
 	}
 
-	parts := p.collectTimelineMediaParts(recent, recent[3:4])
+	parts := p.collectTimelineMediaParts(t.Context(), recent, recent[3:4], nil)
 	var gotBlobs []string
 	var gotLabels []string
 	for _, pt := range parts {
@@ -887,4 +889,145 @@ func (a storeBlobAdapter) Open(ctx context.Context, blobID string) (io.ReadClose
 		return nil, channel.BlobMeta{}, err
 	}
 	return rc, channel.BlobMeta{BlobID: m.BlobID, MIMEType: m.MIMEType, SizeBytes: m.SizeBytes}, nil
+}
+
+func TestContributeTimeline_QuotedOldBilibiliFallbackMountsVideo(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "omni.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	blobs, err := store.NewBlobStore(tmp)
+	if err != nil {
+		t.Fatalf("open blobs: %v", err)
+	}
+
+	fakeMP4 := []byte("\x00\x00\x00\x18ftypmp42quoted-bili-video")
+	var srvURL string
+	biliSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"b_3": "b3", "b_4": "b4"}})
+		case "/x/web-interface/view":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid": "BV1yr1Tz4EuM", "aid": 999, "cid": 888,
+					"title": "旧分享测试视频", "tname": "游戏", "duration": 65,
+					"owner": map[string]any{"name": "测试UP"},
+					"stat":  map[string]any{"view": 12000, "danmaku": 30, "like": 500},
+				},
+			})
+		case "/x/v2/reply":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"replies": []any{}}})
+		case "/x/player/playurl":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"durl": []map[string]any{{"url": srvURL + "/v.mp4", "size": len(fakeMP4)}}},
+			})
+		case "/v.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(fakeMP4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer biliSrv.Close()
+	srvURL = biliSrv.URL
+
+	// Insert an old Bilibili link message (no BlockVideo) followed by 5 filler messages,
+	// with recentTimelineLimit=3 so the quoted message falls outside the recent window.
+	oldBlocks, _ := json.Marshal([]protocol.ContentBlock{
+		{Type: protocol.BlockLink, URL: "https://www.bilibili.com/video/BV1yr1Tz4EuM", Title: "旧分享测试视频", Text: "[哔哩哔哩] 旧分享测试视频"},
+	})
+	if _, err := st.AppendTimelineMessage(ctx, store.TimelineMessage{
+		ChannelID: "napcat", RoomID: "room-bili", MsgID: "old-bili-msg",
+		SenderID: "u1", SenderName: "群友A", TimestampMs: time.Now().Add(-10 * time.Minute).UnixMilli(),
+		ContentJSON: string(oldBlocks), RenderedText: "[链接:旧分享测试视频]", Status: "PROCESSED",
+	}); err != nil {
+		t.Fatalf("append old bili msg: %v", err)
+	}
+	for i := range 5 {
+		if _, err := st.AppendTimelineMessage(ctx, store.TimelineMessage{
+			ChannelID: "napcat", RoomID: "room-bili", MsgID: "filler-" + string(rune('a'+i)),
+			SenderID: "u2", SenderName: "群友B", TimestampMs: time.Now().Add(-time.Duration(5-i) * time.Minute).UnixMilli(),
+			ContentJSON: `[{"type":"text","text":"闲聊"}]`, RenderedText: "闲聊", Status: "PROCESSED",
+		}); err != nil {
+			t.Fatalf("append filler: %v", err)
+		}
+	}
+	replyBlocks, _ := json.Marshal([]protocol.ContentBlock{
+		{Type: protocol.BlockReplyRef, ReplyToMsgID: "old-bili-msg"},
+		{Type: protocol.BlockText, Text: "你能看这个视频吗"},
+	})
+	replySeq, err := st.AppendTimelineMessage(ctx, store.TimelineMessage{
+		ChannelID: "napcat", RoomID: "room-bili", MsgID: "reply-msg",
+		SenderID: "u1", SenderName: "群友A", TimestampMs: time.Now().UnixMilli(),
+		ContentJSON: string(replyBlocks), RenderedText: "[回复:old-bili-msg] 你能看这个视频吗", Status: "UNPROCESSED",
+	})
+	if err != nil {
+		t.Fatalf("append reply msg: %v", err)
+	}
+
+	pipe, err := NewPipeline(PipelineConfig{
+		Store:               st,
+		Blobs:               blobs,
+		Bilibili:            bilibili.NewResolver(bilibili.Options{APIBase: biliSrv.URL}),
+		RecentTimelineLimit: 3,
+		DisableAsyncBg:      true,
+	})
+	if err != nil {
+		t.Fatalf("new pipeline: %v", err)
+	}
+
+	rc := &RunContext{
+		RoomID: "room-bili",
+		PendingMessages: []store.TimelineMessage{
+			{
+				SeqID: replySeq, RoomID: "room-bili", MsgID: "reply-msg",
+				SenderID: "u1", SenderName: "群友A", TimestampMs: time.Now().UnixMilli(),
+				ContentJSON: string(replyBlocks), RenderedText: "[回复:old-bili-msg] 你能看这个视频吗",
+			},
+		},
+	}
+	var draft ContextDraft
+	if err := pipe.contributeTimeline(ctx, rc, &draft); err != nil {
+		t.Fatalf("contributeTimeline: %v", err)
+	}
+
+	joinedDynamic := strings.Join(draft.DynamicBlocks, "\n")
+	if !strings.Contains(joinedDynamic, "<quoted_messages>") || !strings.Contains(joinedDynamic, "old-bili-msg") {
+		t.Fatalf("expected <quoted_messages> containing old-bili-msg, got:\n%s", joinedDynamic)
+	}
+
+	var videoPart *ai.Part
+	var noteText string
+	for i := range draft.MediaParts {
+		if draft.MediaParts[i].Kind == ai.PartVideo {
+			videoPart = &draft.MediaParts[i]
+		}
+		if draft.MediaParts[i].Kind == ai.PartText {
+			noteText += draft.MediaParts[i].Text + "\n"
+		}
+	}
+	if videoPart == nil || videoPart.Media == nil || videoPart.Media.BlobID == "" {
+		t.Fatalf("expected on-demand mounted PartVideo, got parts: %+v", draft.MediaParts)
+	}
+	if !strings.Contains(noteText, "[B站视频分享 | 已载入原片") {
+		t.Fatalf("expected enriched Bilibili card note on video attachment, got: %s", noteText)
+	}
+	rcBlob, _, err := blobs.GetBlob(ctx, videoPart.Media.BlobID)
+	if err != nil {
+		t.Fatalf("get stored video blob: %v", err)
+	}
+	gotBytes, readErr := io.ReadAll(rcBlob)
+	_ = rcBlob.Close()
+	if readErr != nil || !bytes.Equal(gotBytes, fakeMP4) {
+		t.Fatalf("unexpected stored video blob: err=%v len=%d", readErr, len(gotBytes))
+	}
 }

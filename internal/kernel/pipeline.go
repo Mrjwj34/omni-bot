@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"omni-bot/internal/ai"
+	"omni-bot/internal/bilibili"
 	"omni-bot/internal/channel"
 	"omni-bot/internal/meme"
 	"omni-bot/internal/memory"
@@ -82,6 +83,7 @@ type PipelineConfig struct {
 	Emotion             *persona.EmotionEngine
 	Persona             *persona.PersonaEngine
 	Memes               *meme.Vault
+	Bilibili            *bilibili.Resolver
 	ToolsProvider       func(roomID string) (*tools.Registry, func())
 	FeatureFlags        func() store.FeatureFlags
 	BehaviorConfig      func() store.BehaviorConfig
@@ -111,6 +113,7 @@ type Pipeline struct {
 	emotion             *persona.EmotionEngine
 	persona             *persona.PersonaEngine
 	memes               *meme.Vault
+	bilibili            *bilibili.Resolver
 	toolsProvider       func(roomID string) (*tools.Registry, func())
 	featureFlags        func() store.FeatureFlags
 	behaviorConfig      func() store.BehaviorConfig
@@ -194,6 +197,11 @@ func NewPipeline(cfg PipelineConfig) (*Pipeline, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
+	biliResolver := cfg.Bilibili
+	if biliResolver == nil && cfg.Blobs != nil {
+		biliResolver = bilibili.NewResolver(bilibili.Options{Logger: logger})
+	}
+
 	p := &Pipeline{
 		store:               cfg.Store,
 		blobs:               cfg.Blobs,
@@ -203,6 +211,7 @@ func NewPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		emotion:             cfg.Emotion,
 		persona:             cfg.Persona,
 		memes:               cfg.Memes,
+		bilibili:            biliResolver,
 		toolsProvider:       cfg.ToolsProvider,
 		featureFlags:        flagsFn,
 		behaviorConfig:      cfg.BehaviorConfig,
@@ -791,8 +800,46 @@ func (p *Pipeline) contributeTimeline(ctx context.Context, rc *RunContext, draft
 		rc.RecentMessages = recent
 	}
 
+	botName := p.resolveBotName()
+	recentByMsgID := make(map[string]bool, len(recent))
+	for _, m := range recent {
+		if m.MsgID != "" {
+			recentByMsgID[m.MsgID] = true
+		}
+	}
+
+	var quotedExtra []store.TimelineMessage
+	seenQuoted := make(map[string]bool)
+	for _, pm := range rc.PendingMessages {
+		for _, refID := range extractReplyRefIDs(pm.ContentJSON) {
+			if refID == "" || recentByMsgID[refID] || seenQuoted[refID] {
+				continue
+			}
+			seenQuoted[refID] = true
+			if qm, ok, err := p.store.GetTimelineMessageByMsgID(ctx, rc.RoomID, refID); err == nil && ok {
+				quotedExtra = append(quotedExtra, qm)
+			}
+		}
+	}
+
+	if len(quotedExtra) > 0 {
+		var sb strings.Builder
+		sb.WriteString("<quoted_messages>\n")
+		for _, m := range quotedExtra {
+			ts := time.UnixMilli(m.TimestampMs).In(p.location).Format("15:04")
+			speaker := formatSpeakerLabel(m, botName)
+			lineText := renderTimelineMessageText(m)
+			if m.MsgID != "" {
+				fmt.Fprintf(&sb, "[%s] (id:%s) %s: %s\n", ts, m.MsgID, speaker, lineText)
+			} else {
+				fmt.Fprintf(&sb, "[%s] %s: %s\n", ts, speaker, lineText)
+			}
+		}
+		sb.WriteString("</quoted_messages>")
+		draft.AddDynamic(sb.String())
+	}
+
 	if len(recent) > 0 {
-		botName := p.resolveBotName()
 		var sb strings.Builder
 		sb.WriteString("<recent_timeline>\n")
 		for _, m := range recent {
@@ -823,9 +870,9 @@ func (p *Pipeline) contributeTimeline(ctx context.Context, rc *RunContext, draft
 		draft.AddDynamic("<mention_signal>\n最新消息中有人直接 @ 提到了我。\n</mention_signal>")
 	}
 
-	// Mount multimodal media across both pending and recent processed turns so earlier images/videos
+	// Mount multimodal media across quoted, pending, and recent processed turns so earlier images/videos
 	// referenced in follow-up messages are never dropped.
-	draft.MediaParts = append(draft.MediaParts, p.collectTimelineMediaParts(recent, rc.PendingMessages)...)
+	draft.MediaParts = append(draft.MediaParts, p.collectTimelineMediaParts(ctx, recent, rc.PendingMessages, quotedExtra)...)
 	return nil
 }
 
@@ -1386,9 +1433,29 @@ type mountedMedia struct {
 	sender      string
 	timestampMs int64
 	order       int
+	note        string
 }
 
-func (p *Pipeline) collectTimelineMediaParts(recent, pending []store.TimelineMessage) []ai.Part {
+type blobStoreUploader struct {
+	blobs *store.BlobStore
+}
+
+func (u blobStoreUploader) Upload(ctx context.Context, mimeType string, data []byte) (protocol.MediaRef, error) {
+	if u.blobs == nil {
+		return protocol.MediaRef{}, errors.New("blob store not configured")
+	}
+	meta, err := u.blobs.PutBlob(ctx, bytes.NewReader(data), mimeType)
+	if err != nil {
+		return protocol.MediaRef{}, err
+	}
+	return protocol.MediaRef{
+		BlobID:    meta.BlobID,
+		MIMEType:  meta.MIMEType,
+		SizeBytes: meta.SizeBytes,
+	}, nil
+}
+
+func (p *Pipeline) collectTimelineMediaParts(ctx context.Context, recent, pending, quotedExtra []store.TimelineMessage) []ai.Part {
 	botName := p.resolveBotName()
 
 	pendingSet := make(map[int64]bool, len(pending))
@@ -1402,22 +1469,23 @@ func (p *Pipeline) collectTimelineMediaParts(recent, pending []store.TimelineMes
 		}
 	}
 
-	// Build unified chronological message list (recent already contains pending when loaded from DB;
-	// append any pending messages not present in recent for unit-test/synthetic runs).
-	allMsgs := make([]store.TimelineMessage, 0, len(recent)+len(pending))
-	seenSeq := make(map[int64]bool, len(recent))
-	for _, m := range recent {
-		allMsgs = append(allMsgs, m)
-		if m.SeqID > 0 {
-			seenSeq[m.SeqID] = true
+	// Build unified chronological message list (older quoted messages first, then recent + pending).
+	allMsgs := make([]store.TimelineMessage, 0, len(quotedExtra)+len(recent)+len(pending))
+	seenSeq := make(map[int64]bool, len(quotedExtra)+len(recent))
+	appendUnique := func(msgs []store.TimelineMessage) {
+		for _, m := range msgs {
+			if m.SeqID > 0 && seenSeq[m.SeqID] {
+				continue
+			}
+			if m.SeqID > 0 {
+				seenSeq[m.SeqID] = true
+			}
+			allMsgs = append(allMsgs, m)
 		}
 	}
-	for _, m := range pending {
-		if m.SeqID > 0 && seenSeq[m.SeqID] {
-			continue
-		}
-		allMsgs = append(allMsgs, m)
-	}
+	appendUnique(quotedExtra)
+	appendUnique(recent)
+	appendUnique(pending)
 
 	seenBlobs := make(map[string]bool)
 	var (
@@ -1537,6 +1605,45 @@ func (p *Pipeline) collectTimelineMediaParts(recent, pending []store.TimelineMes
 		}
 	}
 
+	// On-demand fallback: if a pending or explicitly quoted message contains a Bilibili link
+	// without an attached video blob (e.g. older/pre-deploy shares), resolve and mount the full MP4 now.
+	if p.bilibili != nil && p.blobs != nil && len(selectedVideos) == 0 {
+		uploader := blobStoreUploader{blobs: p.blobs}
+		for idx := len(allMsgs) - 1; idx >= 0; idx-- {
+			m := allMsgs[idx]
+			if !isPendingMsg(m) && (m.MsgID == "" || !replyTargets[m.MsgID]) {
+				continue
+			}
+			cand := extractBilibiliCandidate(m)
+			if cand == "" {
+				continue
+			}
+			res, ok := p.bilibili.Resolve(ctx, cand, uploader)
+			if !ok || res.Video == nil || res.Video.BlobID == "" {
+				continue
+			}
+			note := ""
+			if res.CardText != "" && !strings.Contains(m.RenderedText, "[B站视频分享") {
+				note = res.CardText
+			}
+			addMedia(mountedMedia{
+				kind: ai.PartVideo,
+				ref: ai.MediaRef{
+					BlobID:    res.Video.BlobID,
+					MIMEType:  res.Video.MIMEType,
+					SizeBytes: res.Video.SizeBytes,
+					Caption:   "B站视频: " + res.Title,
+				},
+				msgID:       m.MsgID,
+				sender:      formatSpeakerLabel(m, botName),
+				timestampMs: m.TimestampMs,
+				order:       idx,
+				note:        note,
+			})
+			break
+		}
+	}
+
 	combined := make([]mountedMedia, 0, len(selectedImages)+len(selectedVideos)+len(selectedAudios))
 	combined = append(combined, selectedImages...)
 	combined = append(combined, selectedVideos...)
@@ -1563,9 +1670,52 @@ func (p *Pipeline) collectTimelineMediaParts(recent, pending []store.TimelineMes
 			label += fmt.Sprintf(" (id:%s)", item.msgID)
 		}
 		label += "]"
+		if item.note != "" {
+			label += " " + item.note
+		}
 		parts = append(parts, ai.TextPart(label), ai.MediaPart(item.kind, item.ref))
 	}
 	return parts
+}
+
+func extractBilibiliCandidate(m store.TimelineMessage) string {
+	if m.ContentJSON != "" && m.ContentJSON != "[]" {
+		var blocks []protocol.ContentBlock
+		if err := json.Unmarshal([]byte(m.ContentJSON), &blocks); err == nil {
+			if cand := findBilibiliInBlocks(blocks); cand != "" {
+				return cand
+			}
+		}
+	}
+	if bilibili.ContainsLink(m.RenderedText) {
+		return m.RenderedText
+	}
+	return ""
+}
+
+func findBilibiliInBlocks(blocks []protocol.ContentBlock) string {
+	for _, blk := range blocks {
+		if blk.Type == protocol.BlockForwardTree {
+			for _, node := range blk.ForwardNodes {
+				if cand := findBilibiliInBlocks(node.Blocks); cand != "" {
+					return cand
+				}
+			}
+			continue
+		}
+		if blk.Type == protocol.BlockLink {
+			if bilibili.ContainsLink(blk.URL) {
+				return blk.URL
+			}
+			if bilibili.ContainsLink(blk.Text) {
+				return blk.Text
+			}
+		}
+		if blk.Type == protocol.BlockText && bilibili.ContainsLink(blk.Text) {
+			return blk.Text
+		}
+	}
+	return ""
 }
 
 func extractMessageMedia(m store.TimelineMessage, sender string, order int) []mountedMedia {

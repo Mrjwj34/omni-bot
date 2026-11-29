@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"omni-bot/internal/bilibili"
 	"omni-bot/internal/protocol"
 )
 
@@ -53,7 +54,7 @@ type BridgeConfig struct {
 	MaxBackoff      time.Duration
 	HTTPClient      *http.Client
 	AudioTranscoder AudioTranscodeFunc
-	Bilibili        *BilibiliResolver
+	Bilibili        *bilibili.Resolver
 	Logger          *slog.Logger
 }
 
@@ -62,7 +63,7 @@ type Bridge struct {
 	kernelWS   string
 	blobs      *HTTPBlobClient
 	httpClient *http.Client
-	bilibili   *BilibiliResolver
+	bilibili   *bilibili.Resolver
 	logger     *slog.Logger
 
 	nickMu sync.RWMutex

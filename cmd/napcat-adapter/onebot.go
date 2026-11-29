@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"omni-bot/internal/bilibili"
 	"omni-bot/internal/protocol"
 )
 
@@ -288,7 +289,7 @@ type NormalizerOptions struct {
 	Media           MediaHelper
 	HTTPClient      *http.Client
 	AudioTranscoder AudioTranscodeFunc
-	Bilibili        *BilibiliResolver
+	Bilibili        *bilibili.Resolver
 	FFmpegPath      string
 	MaxForwardDepth int
 	MaxMediaBytes   int64
@@ -303,7 +304,7 @@ type Normalizer struct {
 	media           MediaHelper
 	httpClient      *http.Client
 	audioTranscoder AudioTranscodeFunc
-	bilibili        *BilibiliResolver
+	bilibili        *bilibili.Resolver
 	maxForwardDepth int
 	maxMediaBytes   int64
 	logger          *slog.Logger
@@ -410,17 +411,28 @@ func (n *Normalizer) enrichBilibiliBlocks(ctx context.Context, blocks []protocol
 	if n.bilibili == nil || len(blocks) == 0 {
 		return blocks
 	}
-	out := make([]protocol.ContentBlock, 0, len(blocks)+1)
 	videoAttached := false
+	return n.enrichBilibiliBlocksRecursive(ctx, blocks, &videoAttached)
+}
+
+func (n *Normalizer) enrichBilibiliBlocksRecursive(ctx context.Context, blocks []protocol.ContentBlock, videoAttached *bool) []protocol.ContentBlock {
+	out := make([]protocol.ContentBlock, 0, len(blocks)+1)
 
 	for _, blk := range blocks {
+		if blk.Type == protocol.BlockForwardTree && len(blk.ForwardNodes) > 0 {
+			for i := range blk.ForwardNodes {
+				blk.ForwardNodes[i].Blocks = n.enrichBilibiliBlocksRecursive(ctx, blk.ForwardNodes[i].Blocks, videoAttached)
+			}
+			out = append(out, blk)
+			continue
+		}
 		if blk.Type == protocol.BlockLink {
 			cand := blk.URL
 			if cand == "" {
 				cand = blk.Text
 			}
-			var uploader BlobUploader
-			if !videoAttached {
+			var uploader bilibili.BlobUploader
+			if !*videoAttached {
 				uploader = n.blobs
 			}
 			if res, ok := n.bilibili.Resolve(ctx, cand, uploader); ok {
@@ -431,7 +443,7 @@ func (n *Normalizer) enrichBilibiliBlocks(ctx context.Context, blocks []protocol
 				blk.Text = res.CardText
 				out = append(out, blk)
 				if res.Video != nil {
-					videoAttached = true
+					*videoAttached = true
 					out = append(out, protocol.ContentBlock{
 						Type:        protocol.BlockVideo,
 						Description: "B站视频: " + res.Title,
@@ -442,8 +454,8 @@ func (n *Normalizer) enrichBilibiliBlocks(ctx context.Context, blocks []protocol
 			}
 		}
 		out = append(out, blk)
-		if blk.Type == protocol.BlockText && !videoAttached {
-			if b23ShortURLPattern.MatchString(blk.Text) || biliVideoURLRe.MatchString(blk.Text) {
+		if blk.Type == protocol.BlockText && !*videoAttached {
+			if bilibili.ContainsLink(blk.Text) {
 				if res, ok := n.bilibili.Resolve(ctx, blk.Text, n.blobs); ok {
 					out = append(out, protocol.ContentBlock{
 						Type:  protocol.BlockLink,
@@ -452,7 +464,7 @@ func (n *Normalizer) enrichBilibiliBlocks(ctx context.Context, blocks []protocol
 						Text:  res.CardText,
 					})
 					if res.Video != nil {
-						videoAttached = true
+						*videoAttached = true
 						out = append(out, protocol.ContentBlock{
 							Type:        protocol.BlockVideo,
 							Description: "B站视频: " + res.Title,

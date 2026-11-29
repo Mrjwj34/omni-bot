@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"omni-bot/internal/bilibili"
 )
 
 func main() {
@@ -54,7 +56,7 @@ func runMain(args []string) error {
 		Level: parseLogLevel(*logLevel),
 	}))
 
-	biliResolver := NewBilibiliResolver(BilibiliResolverOptions{
+	biliResolver := bilibili.NewResolver(bilibili.Options{
 		Logger: logger,
 	})
 
