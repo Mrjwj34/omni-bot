@@ -1288,8 +1288,54 @@ func (p *Pipeline) maybeDistillRoom(ctx context.Context, roomID string) {
 		return
 	}
 	if _, err := p.memory.DistillBatchWith(ctx, roomID, unarchived, distiller); err != nil {
+		if isPermanentDistillSafetyBlock(err) {
+			p.logger.Warn("shallow distillation batch blocked by provider safety filter; isolating offending message",
+				"room_id", roomID, "batch_size", len(unarchived), "err", err)
+			p.distillWithSafetySplit(ctx, roomID, unarchived, distiller)
+			return
+		}
 		p.logger.Warn("background shallow distillation failed", "room_id", roomID, "err", err)
 	}
+}
+
+func (p *Pipeline) distillWithSafetySplit(ctx context.Context, roomID string, msgs []store.TimelineMessage, distiller memory.Distiller) {
+	if len(msgs) == 0 || ctx.Err() != nil {
+		return
+	}
+	if len(msgs) == 1 {
+		if msgs[0].SeqID > 0 {
+			if err := p.store.MarkTimelineArchived(ctx, []int64{msgs[0].SeqID}); err != nil {
+				p.logger.Warn("failed to skip safety-blocked timeline message", "room_id", roomID, "seq_id", msgs[0].SeqID, "err", err)
+			} else {
+				p.logger.Warn("skipped safety-blocked timeline message to unblock distillation", "room_id", roomID, "seq_id", msgs[0].SeqID)
+			}
+		}
+		return
+	}
+	mid := len(msgs) / 2
+	for _, half := range [][]store.TimelineMessage{msgs[:mid], msgs[mid:]} {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := p.memory.DistillBatchWith(ctx, roomID, half, distiller); err != nil {
+			if isPermanentDistillSafetyBlock(err) {
+				p.distillWithSafetySplit(ctx, roomID, half, distiller)
+				continue
+			}
+			p.logger.Warn("background shallow distillation split failed", "room_id", roomID, "batch_size", len(half), "err", err)
+		}
+	}
+}
+
+func isPermanentDistillSafetyBlock(err error) bool {
+	if ai.ErrorKindOf(err) != ai.ErrInvalidArg {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "input blocked") ||
+		strings.Contains(lower, "prohibited") ||
+		strings.Contains(lower, "sensitive words") ||
+		strings.Contains(lower, "safety")
 }
 
 func (p *Pipeline) resolveChatModel() (ai.LanguageModel, error) {

@@ -19,9 +19,10 @@ import (
 
 const (
 	DistillDuplicateCosineThreshold = float32(0.88)
-	DistillTemporalCosineThreshold  = float32(0.62)
+	DistillTemporalCosineThreshold  = float32(0.72)
 	DefaultDreamingMergeThreshold   = float32(0.85)
 	DefaultActiveBudget             = 2000
+	maxSupersededTargets            = 3
 )
 
 // DistilledFact represents one boilerplate-free fact extracted from a conversation batch.
@@ -104,8 +105,8 @@ const distillSystemPrompt = `你负责从熟人群聊记录中提取值得长期
 2. 将所有相对时间（“今天”“昨天”“下周五”“上个月”等）依据每条消息的真实时间戳换算为绝对日期，写入 t_event_date (YYYY-MM-DD) 并在正文中避免悬空相对时间词。
 3. 忽略一次性水群废话、纯表情或无信息量寒暄，只提取人物偏好、习惯、关系、身份变化或重要事件。
 4. kind 仅限 "episodic"（具体时间事件）、"semantic"（稳定事实/关系/当前状态）、"habit"（固定偏好/习惯）；importance 为 1~10 整数。
-5. entities 使用规范化实体锚点（优先复用已知别名表中的 canonical_entity）；若某人更换群昵称或出现新外号，写入 aliases。
-6. 若某条事实明确替代或更新了某实体此前的状态（如换工作、换显卡、搬家、改变偏好），在 updates 字段填写被取代旧主题或旧记忆 ID，否则留空。`
+5. entities 使用规范化实体锚点；每个不同的 sender_id 代表群里完全不同的人，严禁把不同 sender_id 的成员合并到同一个 canonical_entity。若某成员不在已知别名表中，直接使用其群昵称作为独立实体，绝不能硬套表里他人的名字。aliases 中仅填写确认为同一人的昵称/外号映射，且 sender_id 必须填写该外号所指代本人的 sender_id（绝不能误填说话人的 sender_id，不确定时留空 ""）。
+6. 若某条事实明确替代或更新了某实体此前的具体状态（如换工作、换显卡、搬家、改变偏好），在 updates 字段精准填写被取代旧主题关键词（不含人名）或旧记忆 ID，否则留空。`
 
 var distillResponseSchema = map[string]any{
 	"type": "object",
@@ -326,7 +327,7 @@ func (e *Engine) DistillBatchWith(ctx context.Context, roomID string, messages [
 		}
 
 		// Near-duplicate check (cos >= 0.88 or exact normalized content fallback).
-		dup, found, err := e.findNearDuplicate(ctx, roomID, pf.content, vec, DistillDuplicateCosineThreshold)
+		dup, found, err := e.findNearDuplicate(ctx, roomID, pf.content, pf.entities, vec, DistillDuplicateCosineThreshold)
 		if err != nil {
 			return report, err
 		}
@@ -465,12 +466,24 @@ func (e *Engine) RunDreaming(ctx context.Context, roomID string, opts DreamingOp
 		}
 
 		members := make([]store.Memory, 0, len(clusterIndices))
+		var anchorEntities []string
 		for _, idx := range clusterIndices {
 			m, ok, err := e.store.GetMemory(ctx, entries[idx].ID)
 			if err != nil {
 				return report, fmt.Errorf("memory: dreaming load cluster member %q: %w", entries[idx].ID, err)
 			}
 			if !ok || m.Archived || m.SupersededBy != "" {
+				continue
+			}
+			mEntities := canonicalizeEntities(m.Entities, aliasIdx)
+			if len(members) == 0 {
+				anchorEntities = mEntities
+				members = append(members, m)
+				continue
+			}
+			if !entitiesCompatible(anchorEntities, mEntities) {
+				// Release incompatible member so it can still cluster with its own entity.
+				visited[idx] = false
 				continue
 			}
 			members = append(members, m)
@@ -589,35 +602,193 @@ func (e *Engine) syncBatchAliases(
 	observed []AliasObservation,
 	nowMs int64,
 ) (int, aliasIndex, error) {
-	allObs := slices.Clone(observed)
+	// Authoritative 1:1 ownership between sender_id and canonical_entity prevents two distinct
+	// group members from ever collapsing onto the same canonical entity.
 	senderCanon := make(map[string]string, len(existing)+len(observed))
+	canonOwner := make(map[string]string, len(existing)+len(observed))
+	existingAliasOwner := make(map[string]string, len(existing))
+
+	// Pass 1: self-aliases (alias == canonical_entity) establish primary ownership first.
 	for _, a := range existing {
-		if a.SenderID != "" && a.CanonicalEntity != "" {
-			if _, ok := senderCanon[a.SenderID]; !ok {
-				senderCanon[a.SenderID] = a.CanonicalEntity
+		sid := strings.TrimSpace(a.SenderID)
+		canon := strings.TrimSpace(a.CanonicalEntity)
+		alias := strings.TrimSpace(a.Alias)
+		if sid == "" || canon == "" {
+			continue
+		}
+		if strings.EqualFold(alias, canon) {
+			lowCanon := strings.ToLower(canon)
+			if _, taken := canonOwner[lowCanon]; !taken {
+				canonOwner[lowCanon] = sid
+			}
+			if _, ok := senderCanon[sid]; !ok && canonOwner[lowCanon] == sid {
+				senderCanon[sid] = canon
 			}
 		}
 	}
-	for _, o := range observed {
-		if sid := strings.TrimSpace(o.SenderID); sid != "" && strings.TrimSpace(o.CanonicalEntity) != "" {
-			if _, ok := senderCanon[sid]; !ok {
-				senderCanon[sid] = strings.TrimSpace(o.CanonicalEntity)
+	// Pass 2: remaining existing rows claim ownership only when canonical_entity is unowned by another sender.
+	for _, a := range existing {
+		sid := strings.TrimSpace(a.SenderID)
+		canon := strings.TrimSpace(a.CanonicalEntity)
+		alias := strings.TrimSpace(a.Alias)
+		if sid == "" || canon == "" {
+			continue
+		}
+		lowCanon := strings.ToLower(canon)
+		if owner, taken := canonOwner[lowCanon]; taken && owner != sid {
+			continue
+		}
+		if _, ok := senderCanon[sid]; !ok {
+			senderCanon[sid] = canon
+			canonOwner[lowCanon] = sid
+		}
+		if alias != "" {
+			lowAlias := strings.ToLower(alias)
+			if _, exists := existingAliasOwner[lowAlias]; !exists {
+				existingAliasOwner[lowAlias] = sid
 			}
 		}
 	}
+
+	// Ground-truth sender_id <-> sender_name observations from the chat platform timeline.
+	msgSenderNames := make(map[string][]string)
+	nameMsgSenders := make(map[string]map[string]bool)
 	for _, msg := range messages {
+		if msg.IsBot {
+			continue
+		}
 		sid := strings.TrimSpace(msg.SenderID)
 		name := strings.TrimSpace(msg.SenderName)
 		if sid == "" || name == "" {
 			continue
 		}
-		if canon, ok := senderCanon[sid]; ok {
-			allObs = append(allObs, AliasObservation{
-				Alias:           name,
-				CanonicalEntity: canon,
-				SenderID:        sid,
-			})
+		lowName := strings.ToLower(name)
+		if !slices.ContainsFunc(msgSenderNames[sid], func(s string) bool { return strings.EqualFold(s, name) }) {
+			msgSenderNames[sid] = append(msgSenderNames[sid], name)
 		}
+		if nameMsgSenders[lowName] == nil {
+			nameMsgSenders[lowName] = make(map[string]bool)
+		}
+		nameMsgSenders[lowName][sid] = true
+	}
+
+	uniqueMsgOwner := func(name string) string {
+		senders := nameMsgSenders[strings.ToLower(strings.TrimSpace(name))]
+		if len(senders) != 1 {
+			return ""
+		}
+		for sid := range senders {
+			return sid
+		}
+		return ""
+	}
+
+	ownerOf := func(entity string) string {
+		low := strings.ToLower(strings.TrimSpace(entity))
+		if low == "" {
+			return ""
+		}
+		if sid := canonOwner[low]; sid != "" {
+			return sid
+		}
+		if sid := existingAliasOwner[low]; sid != "" {
+			return sid
+		}
+		return uniqueMsgOwner(entity)
+	}
+
+	nameMatchesSender := func(sid, candidate string) bool {
+		names := msgSenderNames[sid]
+		for _, n := range names {
+			if strings.EqualFold(n, candidate) {
+				return true
+			}
+		}
+		return false
+	}
+
+	allObs := make([]AliasObservation, 0, len(observed)+len(messages))
+	for _, o := range observed {
+		alias := strings.TrimSpace(o.Alias)
+		canon := strings.TrimSpace(o.CanonicalEntity)
+		sid := strings.TrimSpace(o.SenderID)
+		if alias == "" || canon == "" {
+			continue
+		}
+
+		aliasOwner := ownerOf(alias)
+		cOwner := ownerOf(canon)
+
+		// Never merge an alias belonging to one sender_id into a canonical_entity owned by another.
+		if aliasOwner != "" && cOwner != "" && aliasOwner != cOwner {
+			continue
+		}
+
+		if sid != "" {
+			switch {
+			case cOwner != "" && cOwner != sid:
+				// LLM attached the speaker's sender_id to an alias referring to someone else.
+				if aliasOwner == sid {
+					continue
+				}
+				sid = cOwner
+			case senderCanon[sid] != "" && !strings.EqualFold(senderCanon[sid], canon):
+				// Only allow renaming sid's canonical entity if alias is actually sid's own name and canon is unowned.
+				if cOwner != "" || (aliasOwner != sid && !nameMatchesSender(sid, alias)) {
+					sid = ""
+				}
+			case senderCanon[sid] == "" && cOwner == "":
+				// When messages contain sender names for sid, require alias or canon to match sid's actual name
+				// so a speaker mentioning another person's nickname cannot bind their own sender_id to that person.
+				if len(msgSenderNames[sid]) > 0 && !nameMatchesSender(sid, alias) && !nameMatchesSender(sid, canon) {
+					sid = ""
+				}
+			}
+		}
+
+		if sid != "" {
+			lowCanon := strings.ToLower(canon)
+			if owner, taken := canonOwner[lowCanon]; !taken || owner == sid {
+				if _, ok := senderCanon[sid]; !ok {
+					senderCanon[sid] = canon
+					canonOwner[lowCanon] = sid
+				}
+			}
+		}
+
+		allObs = append(allObs, AliasObservation{
+			Alias:           alias,
+			CanonicalEntity: canon,
+			SenderID:        sid,
+		})
+	}
+
+	// Sync observed timeline senders: track nickname changes for known senders and seed unmapped
+	// human senders so every group member has a protected canonical anchor.
+	for _, msg := range messages {
+		if msg.IsBot {
+			continue
+		}
+		sid := strings.TrimSpace(msg.SenderID)
+		name := strings.TrimSpace(msg.SenderName)
+		if sid == "" || name == "" {
+			continue
+		}
+		nameOwner := ownerOf(name)
+		if nameOwner != "" && nameOwner != sid {
+			continue
+		}
+		canon, ok := senderCanon[sid]
+		if !ok {
+			canon = name
+			senderCanon[sid] = canon
+			canonOwner[strings.ToLower(canon)] = sid
+		}
+		allObs = append(allObs, AliasObservation{
+			Alias:           name,
+			CanonicalEntity: canon,
+			SenderID:        sid,
+		})
 	}
 	return e.applyAliasUpserts(ctx, roomID, existing, allObs, nowMs)
 }
@@ -642,27 +813,67 @@ func (e *Engine) applyAliasUpserts(
 	nowMs int64,
 ) (int, aliasIndex, error) {
 	existingByLower := make(map[string]store.EntityAlias, len(existing))
+	ownerByLower := make(map[string]string, len(existing)+len(observations))
 	canonGraph := make(map[string]string, len(existing)+len(observations))
+
+	recordOwner := func(entity, sid string) {
+		low := strings.ToLower(strings.TrimSpace(entity))
+		sid = strings.TrimSpace(sid)
+		if low == "" || sid == "" {
+			return
+		}
+		if _, ok := ownerByLower[low]; !ok {
+			ownerByLower[low] = sid
+		}
+	}
+
+	// Self-aliases claim ownership first.
+	for _, a := range existing {
+		if strings.EqualFold(strings.TrimSpace(a.Alias), strings.TrimSpace(a.CanonicalEntity)) {
+			recordOwner(a.CanonicalEntity, a.SenderID)
+		}
+	}
 	for _, a := range existing {
 		low := strings.ToLower(strings.TrimSpace(a.Alias))
+		canon := strings.TrimSpace(a.CanonicalEntity)
 		if low != "" {
 			existingByLower[low] = a
-			canonGraph[low] = strings.TrimSpace(a.CanonicalEntity)
+			canonGraph[low] = canon
+			recordOwner(a.Alias, a.SenderID)
+			recordOwner(canon, a.SenderID)
 		}
 	}
 	for _, o := range observations {
+		recordOwner(o.Alias, o.SenderID)
+		recordOwner(o.CanonicalEntity, o.SenderID)
+	}
+
+	ownersConflict := func(a, b string) bool {
+		oa := ownerByLower[strings.ToLower(strings.TrimSpace(a))]
+		ob := ownerByLower[strings.ToLower(strings.TrimSpace(b))]
+		return oa != "" && ob != "" && oa != ob
+	}
+
+	for _, o := range observations {
 		low := strings.ToLower(strings.TrimSpace(o.Alias))
 		canon := strings.TrimSpace(o.CanonicalEntity)
-		if low != "" && canon != "" {
-			canonGraph[low] = canon
+		if low == "" || canon == "" || ownersConflict(low, canon) {
+			continue
 		}
+		canonGraph[low] = canon
 	}
 
 	resolveRoot := func(entity string) string {
 		cur := strings.TrimSpace(entity)
+		visited := make(map[string]bool, 8)
 		for range 8 {
-			next, ok := canonGraph[strings.ToLower(cur)]
-			if !ok || next == "" || strings.EqualFold(next, cur) {
+			lowCur := strings.ToLower(cur)
+			if visited[lowCur] {
+				break
+			}
+			visited[lowCur] = true
+			next, ok := canonGraph[lowCur]
+			if !ok || next == "" || strings.EqualFold(next, cur) || ownersConflict(cur, next) {
 				break
 			}
 			cur = next
@@ -671,10 +882,15 @@ func (e *Engine) applyAliasUpserts(
 	}
 
 	synced := 0
-	// Collapse any transitive chains already present in entity_aliases.
+	// Collapse any transitive chains already present in entity_aliases without crossing sender boundaries.
 	for _, a := range existing {
 		root := resolveRoot(a.CanonicalEntity)
-		if root != "" && root != a.CanonicalEntity {
+		if root != "" && root != a.CanonicalEntity && !ownersConflict(a.Alias, root) {
+			if a.SenderID != "" {
+				if rootOwner := ownerByLower[strings.ToLower(root)]; rootOwner != "" && rootOwner != a.SenderID {
+					continue
+				}
+			}
 			updated := a
 			updated.CanonicalEntity = root
 			updated.UpdatedAtMs = nowMs
@@ -690,12 +906,27 @@ func (e *Engine) applyAliasUpserts(
 		alias := strings.TrimSpace(o.Alias)
 		canon := resolveRoot(o.CanonicalEntity)
 		sid := strings.TrimSpace(o.SenderID)
-		if alias == "" || canon == "" {
+		if alias == "" || canon == "" || ownersConflict(alias, canon) {
 			continue
 		}
 		low := strings.ToLower(alias)
-		if prev, ok := existingByLower[low]; ok && prev.CanonicalEntity == canon && (sid == "" || prev.SenderID == sid) {
-			continue
+		if prev, ok := existingByLower[low]; ok {
+			if prev.SenderID != "" && sid != "" && prev.SenderID != sid {
+				continue
+			}
+			if prev.SenderID != "" {
+				if cOwner := ownerByLower[strings.ToLower(canon)]; cOwner != "" && cOwner != prev.SenderID {
+					continue
+				}
+			}
+			if prev.CanonicalEntity == canon && (sid == "" || prev.SenderID == sid) {
+				continue
+			}
+		}
+		if sid != "" {
+			if cOwner := ownerByLower[strings.ToLower(canon)]; cOwner != "" && cOwner != sid {
+				continue
+			}
 		}
 		entry := store.EntityAlias{
 			RoomID:          roomID,
@@ -721,15 +952,15 @@ func (e *Engine) applyAliasUpserts(
 	return synced, newAliasIndex(refreshed), nil
 }
 
-func (e *Engine) findNearDuplicate(ctx context.Context, roomID, content string, vec []float32, threshold float32) (store.Memory, bool, error) {
+func (e *Engine) findNearDuplicate(ctx context.Context, roomID, content string, entities []string, vec []float32, threshold float32) (store.Memory, bool, error) {
 	if len(vec) == e.cfg.VectorDim {
-		hits := e.vectors.TopK(roomID, vec, 3, threshold, e.cfg.VectorWorkers)
+		hits := e.vectors.TopK(roomID, vec, 5, threshold, e.cfg.VectorWorkers)
 		for _, h := range hits {
 			m, ok, err := e.store.GetMemory(ctx, h.ID)
 			if err != nil {
 				return store.Memory{}, false, fmt.Errorf("memory: load near-dup candidate %q: %w", h.ID, err)
 			}
-			if ok && !m.Archived && m.SupersededBy == "" {
+			if ok && !m.Archived && m.SupersededBy == "" && entitiesCompatible(entities, m.Entities) {
 				return m, true, nil
 			}
 		}
@@ -747,7 +978,7 @@ func (e *Engine) findNearDuplicate(ctx context.Context, roomID, content string, 
 		if h.Memory.Archived || h.Memory.SupersededBy != "" {
 			continue
 		}
-		if normalizeCompact(h.Memory.Content) == norm {
+		if normalizeCompact(h.Memory.Content) == norm && entitiesCompatible(entities, h.Memory.Entities) {
 			return h.Memory, true, nil
 		}
 	}
@@ -798,23 +1029,81 @@ func (e *Engine) findSupersededTargets(
 			if ok && matchesTimeAndEntity(m) && !candIDs[m.ID] {
 				candIDs[m.ID] = true
 				targets = append(targets, m.ID)
+				if len(targets) >= maxSupersededTargets {
+					break
+				}
+			}
+		}
+		// When vector embeddings are active and nothing crossed the similarity threshold,
+		// do not fall back to an OR-based FTS query that matches solely on entity names.
+		return targets, nil
+	}
+
+	// Non-vector fallback: require topic-token overlap beyond entity names to avoid mass-superseding.
+	entityToks := make(map[string]bool)
+	for _, ent := range entities {
+		for tok := range tokenSet(ent) {
+			entityToks[tok] = true
+		}
+	}
+	topicQuery := strings.TrimSpace(updatesHint)
+	topicToks := make(map[string]bool)
+	for tok := range tokenSet(topicQuery) {
+		if !entityToks[tok] {
+			topicToks[tok] = true
+		}
+	}
+	if len(topicToks) == 0 {
+		topicQuery = content
+		for tok := range tokenSet(content) {
+			if !entityToks[tok] {
+				topicToks[tok] = true
 			}
 		}
 	}
+	if len(topicToks) == 0 {
+		return nil, nil
+	}
 
-	if len(targets) == 0 {
-		ftsHits, err := e.store.SearchMemoriesFTS(ctx, roomID, updatesHint+" "+content, 10, false)
-		if err != nil {
-			return nil, fmt.Errorf("memory: search temporal fts candidates: %w", err)
+	ftsHits, err := e.store.SearchMemoriesFTS(ctx, roomID, topicQuery, 10, false)
+	if err != nil {
+		return nil, fmt.Errorf("memory: search temporal fts candidates: %w", err)
+	}
+	for _, h := range ftsHits {
+		if !matchesTimeAndEntity(h.Memory) || candIDs[h.Memory.ID] {
+			continue
 		}
-		for _, h := range ftsHits {
-			if matchesTimeAndEntity(h.Memory) && !candIDs[h.Memory.ID] {
-				candIDs[h.Memory.ID] = true
-				targets = append(targets, h.Memory.ID)
+		memToks := tokenSet(h.Memory.Content)
+		shared := 0
+		for tok := range topicToks {
+			if memToks[tok] {
+				shared++
 			}
+		}
+		if shared < 2 && float64(shared)/float64(len(topicToks)) < 0.5 {
+			continue
+		}
+		candIDs[h.Memory.ID] = true
+		targets = append(targets, h.Memory.ID)
+		if len(targets) >= maxSupersededTargets {
+			break
 		}
 	}
 	return targets, nil
+}
+
+func entitiesCompatible(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, ea := range a {
+		for _, eb := range b {
+			if strings.EqualFold(strings.TrimSpace(ea), strings.TrimSpace(eb)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var (

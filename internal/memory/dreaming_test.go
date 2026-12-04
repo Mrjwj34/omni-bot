@@ -464,3 +464,183 @@ func TestRunDreamingClusterMergeAliasSyncAndBudgetArchiving(t *testing.T) {
 		t.Fatalf("expected normalized aliases pointing to alice, got %+v", aliasMap)
 	}
 }
+
+func TestAliasSyncPreventsCrossSenderCollapse(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	now := time.Date(2026, 11, 29, 22, 0, 0, 0, time.UTC)
+
+	if err := st.UpsertEntityAlias(ctx, store.EntityAlias{
+		RoomID:          "room_1",
+		Alias:           "倾橙之歌",
+		CanonicalEntity: "倾橙之歌",
+		SenderID:        "3448273362",
+		UpdatedAtMs:     now.Add(-24 * time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed alias: %v", err)
+	}
+
+	eng, err := NewEngine(ctx, st, nil, Config{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Simulate the production bug: speaker 2490346150 (墨雨) mentions nickname "牢橙" (referring to 倾橙之歌),
+	// and LLM erroneously attaches speaker's sender_id 2490346150 to "牢橙 -> 倾橙之歌" and even tries to merge 墨雨 -> 倾橙之歌.
+	_, err = eng.DistillBatchWith(ctx, "room_1", []store.TimelineMessage{
+		{
+			RoomID:       "room_1",
+			SenderID:     "2490346150",
+			SenderName:   "腼腆纯情好骗死宅墨雨",
+			TimestampMs:  now.UnixMilli(),
+			RenderedText: "牢橙一起打帕鲁吗",
+		},
+		{
+			RoomID:       "room_1",
+			SenderID:     "1732561755",
+			SenderName:   "动力小子最忠实的信徒",
+			TimestampMs:  now.Add(time.Second).UnixMilli(),
+			RenderedText: "我爱吃猪脚饭",
+		},
+	}, &stubDistiller{
+		fn: func(_ context.Context, _ string, _ []store.TimelineMessage, _ []store.EntityAlias) (DistillOutput, error) {
+			return DistillOutput{
+				Facts: []DistilledFact{
+					{Kind: "habit", Content: "动力小子最忠实的信徒喜欢吃猪脚饭", TEventDate: "2026-11-29", Importance: 6, Entities: []string{"动力小子最忠实的信徒"}},
+					{Kind: "episodic", Content: "腼腆纯情好骗死宅墨雨约倾橙之歌玩幻兽帕鲁", TEventDate: "2026-11-29", Importance: 5, Entities: []string{"腼腆纯情好骗死宅墨雨", "牢橙"}},
+				},
+				Aliases: []AliasObservation{
+					{Alias: "牢橙", CanonicalEntity: "倾橙之歌", SenderID: "2490346150"},
+					{Alias: "腼腆纯情好骗死宅墨雨", CanonicalEntity: "倾橙之歌", SenderID: "2490346150"},
+					{Alias: "成哥", CanonicalEntity: "倾橙之歌", SenderID: "1732561755"},
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DistillBatchWith: %v", err)
+	}
+
+	aliases, err := st.ListEntityAliases(ctx, "room_1")
+	if err != nil {
+		t.Fatalf("ListEntityAliases: %v", err)
+	}
+	byAlias := make(map[string]store.EntityAlias, len(aliases))
+	for _, a := range aliases {
+		byAlias[a.Alias] = a
+	}
+
+	if got := byAlias["腼腆纯情好骗死宅墨雨"]; got.CanonicalEntity != "腼腆纯情好骗死宅墨雨" || got.SenderID != "2490346150" {
+		t.Fatalf("墨雨 was collapsed or lost ownership: %+v", got)
+	}
+	if got := byAlias["动力小子最忠实的信徒"]; got.CanonicalEntity != "动力小子最忠实的信徒" || got.SenderID != "1732561755" {
+		t.Fatalf("动力小子 was collapsed or lost ownership: %+v", got)
+	}
+	if got := byAlias["牢橙"]; got.CanonicalEntity != "倾橙之歌" || got.SenderID != "3448273362" {
+		t.Fatalf("牢橙 should belong to 倾橙之歌 (3448273362), got %+v", got)
+	}
+
+	mems, err := st.ListMemories(ctx, "room_1", true, 20)
+	if err != nil {
+		t.Fatalf("ListMemories: %v", err)
+	}
+	for _, m := range mems {
+		if strings.Contains(m.Content, "猪脚饭") {
+			if len(m.Entities) != 1 || m.Entities[0] != "动力小子最忠实的信徒" {
+				t.Fatalf("猪脚饭 memory misattributed to %+v", m.Entities)
+			}
+		}
+	}
+}
+
+func TestFindSupersededTargetsDoesNotMassWipeUnrelatedMemories(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	emb := &stubEmbedder{
+		fn: func(text string) []float32 {
+			switch {
+			case strings.Contains(text, "房租"):
+				return singleAxisVec(1)
+			case strings.Contains(text, "碧蓝航线"):
+				return singleAxisVec(2)
+			case strings.Contains(text, "失业"):
+				return singleAxisVec(3)
+			default:
+				return singleAxisVec(4)
+			}
+		},
+	}
+	eng, err := NewEngine(ctx, st, emb, Config{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	for _, m := range []store.Memory{
+		{ID: "m_rent", RoomID: "room_1", Kind: store.MemoryKindSemantic, Content: "德蕾琪娜的狗在徐州租房月租五六百元", TEventMs: now.Add(-48 * time.Hour).UnixMilli(), Importance: 6, Entities: []string{"德蕾琪娜的狗"}, Embedding: singleAxisVec(1)},
+		{ID: "m_game", RoomID: "room_1", Kind: store.MemoryKindSemantic, Content: "德蕾琪娜的狗是碧蓝航线玩家", TEventMs: now.Add(-24 * time.Hour).UnixMilli(), Importance: 6, Entities: []string{"德蕾琪娜的狗"}, Embedding: singleAxisVec(2)},
+	} {
+		if err := eng.UpsertMemory(ctx, m); err != nil {
+			t.Fatalf("UpsertMemory %s: %v", m.ID, err)
+		}
+	}
+
+	rep, err := eng.DistillBatchWith(ctx, "room_1", []store.TimelineMessage{
+		{RoomID: "room_1", SenderID: "884230130", SenderName: "德蕾琪娜的狗", TimestampMs: now.UnixMilli(), RenderedText: "项目结束了现在失业了"},
+	}, &stubDistiller{
+		fn: func(_ context.Context, _ string, _ []store.TimelineMessage, _ []store.EntityAlias) (DistillOutput, error) {
+			return DistillOutput{
+				Facts: []DistilledFact{
+					{Kind: "semantic", Content: "德蕾琪娜的狗因项目结束处于失业状态", TEventDate: "2026-11-29", Importance: 7, Entities: []string{"德蕾琪娜的狗"}, Updates: "工作状态"},
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DistillBatchWith: %v", err)
+	}
+	if rep.Superseded != 0 {
+		t.Fatalf("expected 0 unrelated memories superseded, got %d", rep.Superseded)
+	}
+	for _, id := range []string{"m_rent", "m_game"} {
+		m, ok, err := st.GetMemory(ctx, id)
+		if err != nil || !ok || m.SupersededBy != "" {
+			t.Fatalf("unrelated memory %s was wrongly superseded: %+v (err=%v)", id, m, err)
+		}
+	}
+}
+
+func TestRunDreamingDoesNotMergeDisjointEntities(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	eng, err := NewEngine(ctx, st, nil, Config{
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	for _, m := range []store.Memory{
+		{ID: "p1", RoomID: "room_1", Kind: store.MemoryKindHabit, Content: "张三非常喜欢吃猪脚饭", TEventMs: now.Add(-2 * time.Hour).UnixMilli(), Importance: 7, Entities: []string{"张三"}, Embedding: singleAxisVec(15)},
+		{ID: "p2", RoomID: "room_1", Kind: store.MemoryKindHabit, Content: "李四非常喜欢吃猪脚饭", TEventMs: now.Add(-1 * time.Hour).UnixMilli(), Importance: 7, Entities: []string{"李四"}, Embedding: singleAxisVec(15)},
+	} {
+		if err := eng.UpsertMemory(ctx, m); err != nil {
+			t.Fatalf("UpsertMemory %s: %v", m.ID, err)
+		}
+	}
+
+	rep, err := eng.RunDreaming(ctx, "room_1", DreamingOptions{DisableBudgetArchive: true})
+	if err != nil {
+		t.Fatalf("RunDreaming: %v", err)
+	}
+	if rep.MergedClusters != 0 || rep.SupersededCount != 0 {
+		t.Fatalf("expected disjoint-entity memories not to merge, got %+v", rep)
+	}
+}
