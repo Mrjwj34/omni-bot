@@ -33,6 +33,17 @@ export interface RequestOptions {
 	signal?: AbortSignal;
 }
 
+export interface AuthStatusResponse {
+	enabled: boolean;
+	authenticated: boolean;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+	unauthorizedHandler = fn;
+}
+
 async function requestJSON<T>(
 	path: string,
 	init: RequestInit = {},
@@ -45,6 +56,7 @@ async function requestJSON<T>(
 
 	const res = await fetch(path, {
 		...init,
+		credentials: 'same-origin',
 		headers,
 		signal: opts.signal
 	});
@@ -54,6 +66,9 @@ async function requestJSON<T>(
 	const payload = isJSON ? await res.json().catch(() => null) : await res.text().catch(() => '');
 
 	if (!res.ok) {
+		if (res.status === 401 && !path.startsWith('/api/auth/')) {
+			unauthorizedHandler?.();
+		}
 		const msg =
 			typeof payload === 'object' && payload !== null && 'error' in payload
 				? String((payload as { error: unknown }).error)
@@ -78,6 +93,22 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
 }
 
 export const api = {
+	getAuthStatus(opts?: RequestOptions): Promise<AuthStatusResponse> {
+		return requestJSON<AuthStatusResponse>('/api/auth/status', {}, opts);
+	},
+
+	login(secret: string, opts?: RequestOptions): Promise<AuthStatusResponse> {
+		return requestJSON<AuthStatusResponse>(
+			'/api/auth/login',
+			{ method: 'POST', body: JSON.stringify({ secret }) },
+			opts
+		);
+	},
+
+	logout(opts?: RequestOptions): Promise<AuthStatusResponse> {
+		return requestJSON<AuthStatusResponse>('/api/auth/logout', { method: 'POST' }, opts);
+	},
+
 	getDashboard(opts?: RequestOptions): Promise<DashboardResponse> {
 		return requestJSON<DashboardResponse>('/api/dashboard', {}, opts);
 	},

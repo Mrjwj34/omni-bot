@@ -26,6 +26,7 @@ func runMain(args []string) error {
 	var (
 		kernelURL       = fs.String("kernel-url", "http://127.0.0.1:8080", "Kernel HTTP base URL (for /ws and /api/blobs)")
 		kernelWSURL     = fs.String("kernel-ws-url", "", "Optional Kernel WS URL override (defaults to <kernel-url>/ws)")
+		kernelToken     = fs.String("kernel-token", "", "Optional Bearer token for Kernel WS & blob auth (falls back to OMNI_KERNEL_TOKEN or OMNI_WEBUI_SECRET env)")
 		napcatWSURL     = fs.String("napcat-ws-url", "", "NapCat OneBot v11 WS URL (client mode; defaults to ws://127.0.0.1:3001 if -napcat-listen is unset)")
 		napcatListen    = fs.String("napcat-listen", "", "Optional reverse WS listen address for NapCat (e.g. :3001)")
 		napcatToken     = fs.String("napcat-token", "", "Bearer token for NapCat WS auth (falls back to NAPCAT_TOKEN env)")
@@ -51,6 +52,13 @@ func runMain(args []string) error {
 	if token == "" {
 		token = os.Getenv("NAPCAT_TOKEN")
 	}
+	kToken := strings.TrimSpace(*kernelToken)
+	if kToken == "" {
+		kToken = strings.TrimSpace(os.Getenv("OMNI_KERNEL_TOKEN"))
+	}
+	if kToken == "" {
+		kToken = strings.TrimSpace(os.Getenv("OMNI_WEBUI_SECRET"))
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: parseLogLevel(*logLevel),
@@ -64,6 +72,7 @@ func runMain(args []string) error {
 		ChannelID:       *channelID,
 		KernelHTTPURL:   *kernelURL,
 		KernelWSURL:     *kernelWSURL,
+		KernelToken:     kToken,
 		NapCatWSURL:     wsURL,
 		NapCatListen:    listenAddr,
 		NapCatToken:     token,

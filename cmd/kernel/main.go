@@ -64,6 +64,7 @@ func runServe(
 	sandboxDir := fs.String("sandbox", "", "Optional isolated directory for default-off Bash/file tools")
 	envFile := fs.String("env", "", "Optional .env.local path to load non-destructively")
 	logLevel := fs.String("log-level", "info", "Log level (debug, info, warn, error)")
+	webuiSecret := fs.String("webui-secret", "", "Optional static secret key protecting WebUI API & WS (falls back to OMNI_WEBUI_SECRET env)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -85,10 +86,16 @@ func runServe(
 	logger := newLogger(stderr, *logLevel)
 	slog.SetDefault(logger)
 
+	secret := strings.TrimSpace(*webuiSecret)
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("OMNI_WEBUI_SECRET"))
+	}
+
 	rt, err := kernel.NewRuntime(ctx, kernel.RuntimeOptions{
-		DataDir:    *dataDir,
-		SandboxDir: *sandboxDir,
-		Logger:     logger,
+		DataDir:     *dataDir,
+		SandboxDir:  *sandboxDir,
+		Logger:      logger,
+		WebUISecret: secret,
 	})
 	if err != nil {
 		return err
@@ -159,6 +166,6 @@ func newLogger(w io.Writer, levelStr string) *slog.Logger {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  kernel [serve] [--addr :8080] [--data ./data] [--sandbox DIR] [--env .env.local] [--log-level info]")
+	fmt.Fprintln(w, "  kernel [serve] [--addr :8080] [--data ./data] [--sandbox DIR] [--env .env.local] [--webui-secret KEY] [--log-level info]")
 	fmt.Fprintln(w, "  kernel migrate-legacy --from <legacy_dir> [--data ./data] [--channel napcat] [--json]")
 }

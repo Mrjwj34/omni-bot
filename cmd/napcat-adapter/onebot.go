@@ -196,9 +196,10 @@ type MediaHelper interface {
 type AudioTranscodeFunc func(ctx context.Context, data []byte, srcMIME string) ([]byte, string, error)
 
 type HTTPBlobClient struct {
-	baseURL    string
-	httpClient *http.Client
-	maxBytes   int64
+	baseURL     string
+	httpClient  *http.Client
+	maxBytes    int64
+	bearerToken string
 }
 
 func NewHTTPBlobClient(baseURL string, client *http.Client) *HTTPBlobClient {
@@ -209,6 +210,16 @@ func NewHTTPBlobClient(baseURL string, client *http.Client) *HTTPBlobClient {
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		httpClient: client,
 		maxBytes:   defaultMaxMediaBytes,
+	}
+}
+
+func (c *HTTPBlobClient) SetBearerToken(token string) {
+	c.bearerToken = strings.TrimSpace(token)
+}
+
+func (c *HTTPBlobClient) applyAuth(req *http.Request) {
+	if c.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
 	}
 }
 
@@ -224,6 +235,7 @@ func (c *HTTPBlobClient) Upload(ctx context.Context, mimeType string, data []byt
 		return protocol.MediaRef{}, fmt.Errorf("build blob upload request: %w", err)
 	}
 	req.Header.Set("Content-Type", mimeType)
+	c.applyAuth(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -260,6 +272,7 @@ func (c *HTTPBlobClient) Download(ctx context.Context, blobID string) ([]byte, s
 	if err != nil {
 		return nil, "", fmt.Errorf("build blob download request: %w", err)
 	}
+	c.applyAuth(req)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("download blob %q: %w", blobID, err)

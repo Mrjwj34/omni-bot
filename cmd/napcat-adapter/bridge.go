@@ -43,6 +43,7 @@ type BridgeConfig struct {
 	ChannelID       string
 	KernelHTTPURL   string
 	KernelWSURL     string
+	KernelToken     string
 	NapCatWSURL     string
 	NapCatListen    string
 	NapCatToken     string
@@ -123,10 +124,13 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		logger = slog.Default()
 	}
 
+	blobs := NewHTTPBlobClient(cfg.KernelHTTPURL, httpClient)
+	blobs.SetBearerToken(cfg.KernelToken)
+
 	return &Bridge{
 		cfg:        cfg,
 		kernelWS:   kernelWS,
-		blobs:      NewHTTPBlobClient(cfg.KernelHTTPURL, httpClient),
+		blobs:      blobs,
 		httpClient: httpClient,
 		bilibili:   cfg.Bilibili,
 		logger:     logger.With("component", "napcat.bridge", "channel_id", cfg.ChannelID),
@@ -284,7 +288,15 @@ func (b *Bridge) runKernelLoop(ctx context.Context) {
 
 func (b *Bridge) serveKernelOnce(ctx context.Context) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, b.cfg.RPCTimeout)
-	ws, _, err := websocket.Dial(dialCtx, b.kernelWS, nil)
+	var dialOpts *websocket.DialOptions
+	if tok := strings.TrimSpace(b.cfg.KernelToken); tok != "" {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization": []string{"Bearer " + tok},
+			},
+		}
+	}
+	ws, _, err := websocket.Dial(dialCtx, b.kernelWS, dialOpts)
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("dial kernel ws: %w", err)

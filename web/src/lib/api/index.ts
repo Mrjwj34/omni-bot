@@ -1,3 +1,3 @@
-export { api, ApiError } from './client';
-export type { RequestOptions } from './client';
+export { api, ApiError, setUnauthorizedHandler } from './client';
+export type { AuthStatusResponse, RequestOptions } from './client';
 export * from './types';

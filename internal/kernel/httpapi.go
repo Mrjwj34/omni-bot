@@ -282,6 +282,11 @@ func (rt *Runtime) RegisterRoutes(mux *http.ServeMux) {
 		rt.Hub.RegisterRoutes(mux)
 	}
 
+	// Static WebUI auth gate
+	mux.HandleFunc("GET /api/auth/status", rt.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/login", rt.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", rt.handleAuthLogout)
+
 	// Dashboard & live PAD history
 	mux.HandleFunc("GET /api/dashboard", rt.handleGetDashboard)
 	mux.HandleFunc("GET /api/pad/history", rt.handleGetPADHistory)

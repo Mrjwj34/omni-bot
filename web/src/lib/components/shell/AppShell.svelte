@@ -1,8 +1,9 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { page } from '$app/state';
-	import { Menu, PanelLeftClose, PanelLeftOpen } from '@lucide/svelte';
+	import { Lock, Menu, PanelLeftClose, PanelLeftOpen } from '@lucide/svelte';
 	import { Badge, Button, Dialog, cn } from '$lib/components/ui';
+	import { auth } from '$lib/stores/auth.svelte';
 	import { realtime } from '$lib/stores/realtime.svelte';
 	import PADMiniPill from './PADMiniPill.svelte';
 	import { isNavActive, NAV_ITEMS } from './nav';
@@ -162,6 +163,26 @@
 						</span>
 					{/if}
 				</div>
+
+				{#if auth.enabled}
+					<button
+						type="button"
+						title="锁定控制台"
+						onclick={() => {
+							realtime.disconnect();
+							void auth.logout();
+						}}
+						class={cn(
+							'flex cursor-pointer items-center gap-2 rounded-[var(--radius-panel)] bg-surface-subtle/75 px-2.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-tint-rose hover:text-rose-600',
+							collapsed ? 'justify-center px-0' : 'justify-center'
+						)}
+					>
+						<Lock class="size-3.5 shrink-0" />
+						{#if !collapsed}
+							<span>锁定控制台</span>
+						{/if}
+					</button>
+				{/if}
 			</div>
 		</aside>
 

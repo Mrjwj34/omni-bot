@@ -52,6 +52,7 @@ type RuntimeOptions struct {
 	Logger          *slog.Logger
 	InitialAI       *ai.Registry
 	DisableAsyncBg  bool
+	WebUISecret     string
 }
 
 // Runtime bundles all Kernel subsystems, hot-reloadable AI/Tool/MCP state, Channel Hub, and HTTP API.
@@ -66,12 +67,15 @@ type Runtime struct {
 	MCP      *mcp.Manager
 	Pipeline *Pipeline
 
-	ownsStore  bool
-	sandboxDir string
-	location   *time.Location
-	clock      func() time.Time
-	logger     *slog.Logger
-	startedAt  time.Time
+	ownsStore        bool
+	sandboxDir       string
+	location         *time.Location
+	clock            func() time.Time
+	logger           *slog.Logger
+	startedAt        time.Time
+	webuiSecret      string
+	webuiCookieToken string
+	authFailDelay    time.Duration
 
 	aiReg        atomic.Pointer[ai.Registry]
 	features     atomic.Pointer[store.FeatureFlags]
@@ -146,18 +150,27 @@ func NewRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
+	webuiSecret := strings.TrimSpace(opts.WebUISecret)
+	var webuiCookieToken string
+	if webuiSecret != "" {
+		webuiCookieToken = deriveWebUIAuthToken(webuiSecret)
+	}
+
 	rt := &Runtime{
-		Store:      st,
-		Blobs:      blobs,
-		ownsStore:  ownsStore,
-		sandboxDir: sandboxDir,
-		location:   loc,
-		clock:      clock,
-		logger:     logger.With("component", "kernel.runtime"),
-		startedAt:  clock(),
-		mcpErrs:    make(map[string]string),
-		bgCtx:      bgCtx,
-		bgCancel:   bgCancel,
+		Store:            st,
+		Blobs:            blobs,
+		ownsStore:        ownsStore,
+		sandboxDir:       sandboxDir,
+		location:         loc,
+		clock:            clock,
+		logger:           logger.With("component", "kernel.runtime"),
+		startedAt:        clock(),
+		webuiSecret:      webuiSecret,
+		webuiCookieToken: webuiCookieToken,
+		authFailDelay:    webuiAuthFailDelay,
+		mcpErrs:          make(map[string]string),
+		bgCtx:            bgCtx,
+		bgCancel:         bgCancel,
 	}
 
 	defFlags := store.DefaultFeatureFlags()
@@ -796,7 +809,7 @@ func (rt *Runtime) Handler(webuiHandler http.Handler) http.Handler {
 	if webuiHandler != nil {
 		mux.Handle("/", webuiHandler)
 	}
-	return mux
+	return rt.authMiddleware(mux)
 }
 
 // Close gracefully shuts down the pipeline, background tasks, Channel Hub, MCP clients, and owned SQLite store.
