@@ -552,3 +552,52 @@ func TestContextCanceledNotRetryable(t *testing.T) {
 		t.Fatalf("canceled request must not be retryable: %v", err)
 	}
 }
+
+func TestInteractionsToolChoiceNoneAndValidation(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if err := json.Unmarshal(raw, &gotBody); err != nil {
+			t.Fatalf("unmarshal body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "interaction",
+			"status": "completed",
+			"steps": [{"type": "model_output", "content": [{"type": "text", "text": "done"}]}]
+		}`))
+	}))
+	defer srv.Close()
+
+	lm, err := google.NewLanguageModel(t.Context(), testResolved(srv.URL, "gemini-4-helium"))
+	if err != nil {
+		t.Fatalf("NewLanguageModel: %v", err)
+	}
+
+	_, err = lm.Generate(t.Context(), ai.GenerateRequest{
+		Messages:   []ai.Message{{Role: ai.RoleUser, Parts: []ai.Part{ai.TextPart("summarize")}}},
+		Tools:      []ai.ToolDef{{Name: "web_search", Description: "search", Parameters: map[string]any{"type": "object"}}},
+		ToolChoice: ai.ToolChoiceNone,
+	})
+	if err != nil {
+		t.Fatalf("Generate with tool_choice=none: %v", err)
+	}
+	gc, _ := gotBody["generation_config"].(map[string]any)
+	if gc["tool_choice"] != "none" {
+		t.Fatalf("generation_config.tool_choice = %v, want none", gc["tool_choice"])
+	}
+	if tools, _ := gotBody["tools"].([]any); len(tools) != 1 {
+		t.Fatalf("expected tools preserved for prefix cache, got %v", gotBody["tools"])
+	}
+
+	_, err = lm.Generate(t.Context(), ai.GenerateRequest{
+		Messages:   []ai.Message{{Role: ai.RoleUser, Parts: []ai.Part{ai.TextPart("hi")}}},
+		ToolChoice: "bogus",
+	})
+	if err == nil || ai.ErrorKindOf(err) != ai.ErrInvalidArg {
+		t.Fatalf("expected invalid_arg for unsupported tool_choice, got %v", err)
+	}
+}

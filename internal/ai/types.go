@@ -164,10 +164,14 @@ func IntPtr(v int) *int {
 	return &v
 }
 
+// ToolChoiceNone instructs compatible language models to disable tool calls for a turn.
+const ToolChoiceNone = "none"
+
 type GenerateRequest struct {
 	System          string
 	Messages        []Message
 	Tools           []ToolDef
+	ToolChoice      string
 	ResponseSchema  map[string]any
 	ThinkingLevel   string
 	MaxOutputTokens int

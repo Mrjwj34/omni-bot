@@ -250,6 +250,71 @@ func TestAgentLoop_RetryPolicyToolErrorsAndPrefixCacheInvariance(t *testing.T) {
 	}
 }
 
+func TestAgentLoop_FinalRoundToolChoiceConvergence(t *testing.T) {
+	var toolExecCount int
+	reg := tools.NewRegistry()
+	if err := reg.Register(tools.FuncTool{
+		Def: ai.ToolDef{Name: "web_search", Description: "search"},
+		Fn: func(_ context.Context, _ []byte) (tools.Result, error) {
+			toolExecCount++
+			return tools.Result{Text: "snippet"}, nil
+		},
+	}); err != nil {
+		t.Fatalf("register tool: %v", err)
+	}
+
+	draft := &ContextDraft{
+		Tools:    reg,
+		MaxSteps: 3,
+	}
+	draft.AddStatic("SYS")
+	draft.AddDynamic("USER")
+	spec := draft.Freeze()
+
+	lm := &stubLanguageModel{
+		fn: func(call int, req ai.GenerateRequest) (ai.GenerateResponse, error) {
+			if call < 2 {
+				if req.ToolChoice != "" {
+					t.Errorf("round %d ToolChoice = %q, want empty", call+1, req.ToolChoice)
+				}
+				return ai.GenerateResponse{
+					ToolCalls: []ai.ToolCall{{ID: "c", Name: "web_search"}},
+				}, nil
+			}
+			// Final round keeps tool schemas for prefix cache, disables tool calling explicitly,
+			// and appends a user nudge so providers cannot mimic prior tool_call history.
+			if len(req.Tools) != 1 || req.Tools[0].Name != "web_search" {
+				t.Errorf("final round Tools = %+v, want preserved web_search", req.Tools)
+			}
+			if req.ToolChoice != ai.ToolChoiceNone {
+				t.Errorf("final round ToolChoice = %q, want %q", req.ToolChoice, ai.ToolChoiceNone)
+			}
+			lastMsg := req.Messages[len(req.Messages)-1]
+			if lastMsg.Role != ai.RoleUser || len(lastMsg.Parts) != 1 || !strings.Contains(lastMsg.Parts[0].Text, "停止调用工具") {
+				t.Errorf("expected trailing synthesis prompt, got %+v", lastMsg)
+			}
+			// Even if a provider still emits a tool call alongside text on the final round,
+			// accept the text and skip executing unreachable tools.
+			return ai.GenerateResponse{
+				Text:      "根据已有结果给你总结一下",
+				ToolCalls: []ai.ToolCall{{ID: "late", Name: "web_search"}},
+			}, nil
+		},
+	}
+
+	rc := &RunContext{RunID: "run-final-round", RoomID: "room-1"}
+	loop := NewAgentLoop(LoopOptions{MaxSteps: 3, RetryBackoff: time.Millisecond})
+	if err := loop.Execute(t.Context(), rc, spec, lm); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if rc.RawOutput != "根据已有结果给你总结一下" {
+		t.Fatalf("RawOutput = %q", rc.RawOutput)
+	}
+	if toolExecCount != 2 {
+		t.Fatalf("toolExecCount = %d, want 2 (final-round call skipped)", toolExecCount)
+	}
+}
+
 func TestKernelE2E_FullPipelineAndDreaming(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()

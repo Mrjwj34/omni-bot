@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	defaultRetryBackoff = 250 * time.Millisecond
-	maxToolPreviewRunes = 240
+	defaultRetryBackoff       = 250 * time.Millisecond
+	maxToolPreviewRunes       = 240
+	finalRoundSynthesisPrompt = "（已达到本轮工具调用上限，请停止调用工具，直接基于上方已获取的信息自然回复；若仍有未查清的细节，直接如实说没查到。）"
 )
 
 var (
@@ -82,10 +83,15 @@ func (l *AgentLoop) Execute(ctx context.Context, rc *RunContext, spec *RunSpec, 
 		}
 
 		req := spec.BaseGenerateRequest(history)
-		// On the final allowed round after prior tool calls, withhold tool schemas so the model
-		// synthesizes a final reply from already-fetched tool results instead of hitting ErrMaxStepsReached.
+		// On the final allowed round after prior tool calls, keep tool declarations intact (preserving
+		// prefix cache and Gemini thought-signature context) while explicitly disabling tool choice
+		// and adding a synthesis nudge so the model replies instead of hitting ErrMaxStepsReached.
 		if round == limit-1 && round > 0 && len(req.Tools) > 0 {
-			req.Tools = nil
+			req.ToolChoice = ai.ToolChoiceNone
+			req.Messages = append(slices.Clone(req.Messages), ai.Message{
+				Role:  ai.RoleUser,
+				Parts: []ai.Part{ai.TextPart(finalRoundSynthesisPrompt)},
+			})
 		}
 		t0 := time.Now()
 		resp, retried, err := l.generateWithControlledRetry(ctx, model, req)
@@ -108,6 +114,14 @@ func (l *AgentLoop) Execute(ctx context.Context, rc *RunContext, spec *RunSpec, 
 		}
 
 		rc.TotalUsage.Add(resp.Usage)
+		detail := map[string]any{
+			"round":      round + 1,
+			"tool_calls": len(resp.ToolCalls),
+			"retried":    retried,
+		}
+		if req.ToolChoice != "" {
+			detail["tool_choice"] = req.ToolChoice
+		}
 		step := rc.AppendStep(TraceStep{
 			Stage:        StageLoop,
 			Name:         fmt.Sprintf("llm_round_%d", round+1),
@@ -116,17 +130,20 @@ func (l *AgentLoop) Execute(ctx context.Context, rc *RunContext, spec *RunSpec, 
 			TokensIn:     derefInt(resp.Usage.InputTokens),
 			TokensOut:    derefInt(resp.Usage.OutputTokens),
 			CachedTokens: derefInt(resp.Usage.CachedTokens),
-			Detail: map[string]any{
-				"round":      round + 1,
-				"tool_calls": len(resp.ToolCalls),
-				"retried":    retried,
-			},
+			Detail:       detail,
 		})
 		l.emitStep(rc, step)
 
 		if len(resp.ToolCalls) == 0 {
 			rc.RawOutput = resp.Text
 			return nil
+		}
+		if round == limit-1 {
+			if strings.TrimSpace(resp.Text) != "" {
+				rc.RawOutput = resp.Text
+				return nil
+			}
+			return ErrMaxStepsReached
 		}
 
 		assistantMsg := buildAssistantToolMessage(resp)

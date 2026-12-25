@@ -317,6 +317,20 @@ func (m *LanguageModel) buildGenerationConfig(req ai.GenerateRequest) (*interact
 		cfg.Seed = &seed
 		hasAny = true
 	}
+	if tc := strings.ToLower(strings.TrimSpace(req.ToolChoice)); tc != "" {
+		switch tc {
+		case "auto", "any", "none", "validated":
+			choice := interactions.NewToolChoice(interactions.ToolChoiceType(tc))
+			cfg.ToolChoice = &choice
+			hasAny = true
+		default:
+			return nil, &ai.Error{
+				Kind:     ai.ErrInvalidArg,
+				Provider: m.provider,
+				Message:  fmt.Sprintf("unsupported tool_choice %q", req.ToolChoice),
+			}
+		}
+	}
 	if !hasAny {
 		return nil, nil
 	}
